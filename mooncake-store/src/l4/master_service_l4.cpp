@@ -486,7 +486,8 @@ size_t MasterService::DropDfsReplicasAfterRootReplacement() {
             auto& metadata = accessor.Get();
             const auto previous_media = KvMediaSnapshot(metadata);
             const auto removed = EraseReplicasWithCacheTotalAccounting(
-                metadata, [](const Replica& replica) { return replica.is_dfs_replica(); });
+                metadata, ref.key,
+                [](const Replica& replica) { return replica.is_dfs_replica(); });
             removed_replicas += removed;
             if (!removed) continue;
             if (!metadata.IsValid()) {
@@ -1144,7 +1145,7 @@ void MasterService::RestoreRecoveredDfsReplicas(bool rebuild_metadata) {
             replicas.emplace_back(entry.descriptor, ReplicaStatus::COMPLETE);
             accessor.Publish(UUID{}, std::chrono::system_clock::now(),
                 entry.descriptor.object_size, std::move(replicas), std::nullopt,
-                false, ObjectDataType::UNKNOWN, std::string(), tenant, entry.key);
+                false, ObjectDataType::UNKNOWN, std::string());
             ++restored;
         }
     }
