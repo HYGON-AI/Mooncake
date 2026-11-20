@@ -643,6 +643,81 @@ TEST_F(DfsBucketBackendTest, EpochInvalidationReopensReusedBucketPath) {
     EXPECT_EQ(ReadObject("epoch_reuse", desc), new_value);
 }
 
+TEST_F(DfsBucketBackendTest,
+       EpochChangeRefreshesSymlinkRootBeforeReadAndWrite) {
+    const std::string key = "symlink_epoch";
+    const std::string old_value(4096, 'O');
+    const std::string new_value(4096, 'N');
+    auto desc = WriteObject(key, old_value);
+    const auto bucket_name = std::filesystem::path(desc.file_path).filename();
+    BucketTempDir replacement("dfs_bucket_symlink_replacement");
+    BucketTempDir links("dfs_bucket_symlink_links");
+    const auto alias = links.file("current");
+    std::filesystem::create_directory_symlink(tmp_->path(), alias);
+    std::filesystem::copy_file(
+        desc.file_path,
+        std::filesystem::path(replacement.path()) / bucket_name);
+    const auto new_identity =
+        SerializeDfsRootIdentity("dfs_backend_test", UUID{7, 8});
+    WriteTestDfsRootIdentity(replacement.path(), new_identity);
+    WriteTestDfsReadProbe(replacement.path(), new_identity);
+
+    auto config = config_;
+    config.fsdir = alias;
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = alias;
+    auto adapter = std::make_unique<FaultyPosixFsAdapter>();
+    adapter_ = adapter.get();
+    backend_ = MakeTestBackend(file_config, config, std::move(adapter));
+    ASSERT_TRUE(backend_->Init());
+    UUID epoch{4, 1};
+    backend_->SetMasterEpochProvider(
+        [&]() -> tl::expected<UUID, ErrorCode> { return epoch; });
+    ASSERT_TRUE(backend_->UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    desc.file_path = (std::filesystem::path(alias) / bucket_name).string();
+    desc.master_epoch = epoch;
+    auto write = [&](const DistributedFSDescriptor& target,
+                     const std::string& value) {
+        return backend_->BatchWrite(
+            {{key, target, {{const_cast<char*>(value.data()), value.size()}}}});
+    };
+    auto old_write = write(desc, old_value);
+    ASSERT_EQ(old_write.size(), 1u);
+    ASSERT_TRUE(old_write[0]);
+    EXPECT_EQ(ReadObject(key, desc), old_value);
+
+    ASSERT_TRUE(std::filesystem::remove(alias));
+    std::filesystem::create_directory_symlink(replacement.path(), alias);
+    epoch = UUID{4, 2};
+    ASSERT_TRUE(backend_->UpdateDfsRootBinding({new_identity, epoch}));
+    ASSERT_TRUE(backend_->ProbeRead());
+    auto next = desc;
+    next.master_epoch = epoch;
+    auto new_write = write(next, new_value);
+    ASSERT_EQ(new_write.size(), 1u);
+    ASSERT_TRUE(new_write[0]);
+    EXPECT_EQ(ReadObject(key, next), new_value);
+
+    // Read each physical directory directly: a backend round trip alone could
+    // succeed even if both operations incorrectly used the old directory.
+    for (const auto& [root, expected] :
+         std::vector<std::pair<std::string, std::string>>{
+             {tmp_->path(), old_value}, {replacement.path(), new_value}}) {
+        std::ifstream disk(std::filesystem::path(root) / bucket_name,
+                           std::ios::binary);
+        disk.seekg(static_cast<std::streamoff>(desc.offset));
+        std::string bytes(expected.size(), '\0');
+        disk.read(bytes.data(), bytes.size());
+        ASSERT_TRUE(disk.good()) << root;
+        EXPECT_EQ(bytes, expected) << root;
+    }
+    auto stale = write(desc, old_value);
+    ASSERT_EQ(stale.size(), 1u);
+    ASSERT_FALSE(stale[0]);
+    EXPECT_EQ(stale[0].error(), ErrorCode::DFS_STALE_HANDLE);
+}
+
 TEST_F(DfsBucketBackendTest, MasterEpochReopensReusedBucketBeforeReadAndWrite) {
     const std::string key = "epoch_trigger";
     const std::string old_value(4096, 'O');
@@ -1381,6 +1456,109 @@ TEST(DistributedStorageBackendRootTest,
     EXPECT_EQ(std::distance(std::filesystem::directory_iterator(root.path()),
                             std::filesystem::directory_iterator{}),
               1);
+}
+
+namespace {
+
+class InitTrackingPosixAdapter : public PosixFsAdapter {
+   public:
+    tl::expected<void, ErrorCode> Init(const std::string& root) override {
+        if (before_init) before_init();
+        return PosixFsAdapter::Init(root);
+    }
+
+    tl::expected<size_t, ErrorCode> ReadFile(const std::string& path,
+                                             void* data, size_t size) override {
+        ++read_calls;
+        return PosixFsAdapter::ReadFile(path, data, size);
+    }
+
+    std::function<void()> before_init;
+    std::atomic<int> read_calls{0};
+};
+
+}  // namespace
+
+TEST(DistributedStorageBackendRootTest,
+     SnapshotEpochAfterFailedInitializationDoesNotAccessAdapter) {
+    BucketTempDir root("dfs_snapshot_failed_init");
+    auto config = MakeBucketConfig(root.path());
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    auto adapter = std::make_unique<InitTrackingPosixAdapter>();
+    auto* tracked = adapter.get();
+    DistributedStorageBackend backend(file_config, config, std::move(adapter));
+    const UUID epoch{8, 1};
+    int confirmations = 0;
+    backend.SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        ++confirmations;
+        return epoch;
+    });
+
+    EXPECT_FALSE(backend.Init());  // Master has not published an identity yet.
+    ASSERT_FALSE(backend.IsInitialized());
+    ASSERT_TRUE(backend.UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    const int reads = tracked->read_calls.load();
+    // The DFS heartbeat calls this directly when a snapshot arrives.
+    auto guard = backend.AcquireBucketEpoch(epoch);
+    ASSERT_FALSE(guard);
+    EXPECT_EQ(guard.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_EQ(confirmations, 0);
+    EXPECT_EQ(tracked->read_calls.load(), reads);
+    EXPECT_FALSE(backend.IsInitialized());
+
+    ASSERT_TRUE(backend.ProbeWrite());
+    EXPECT_TRUE(backend.AcquireBucketEpoch(epoch));
+    EXPECT_EQ(confirmations, 1);
+}
+
+TEST(DistributedStorageBackendRootTest,
+     SnapshotEpochDuringProbeInitializationWaitsForReadyBackend) {
+    BucketTempDir root("dfs_snapshot_probe_init");
+    auto config = MakeBucketConfig(root.path());
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    auto adapter = std::make_unique<InitTrackingPosixAdapter>();
+    auto* tracked = adapter.get();
+    DistributedStorageBackend backend(file_config, config, std::move(adapter));
+    EXPECT_FALSE(backend.Init());
+    const UUID epoch{8, 2};
+    int confirmations = 0;
+    backend.SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
+        ++confirmations;
+        return epoch;
+    });
+    ASSERT_TRUE(backend.UpdateDfsRootBinding({kTestDfsRootIdentity, epoch}));
+    WriteTestDfsReadProbe(root.path());
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    tracked->before_init = [&] {
+        entered.set_value();
+        released.wait();
+    };
+    auto probe =
+        std::async(std::launch::async, [&] { return backend.ProbeRead(); });
+    const auto status = entered.get_future().wait_for(std::chrono::seconds(2));
+    const int reads = tracked->read_calls.load();
+    EXPECT_FALSE(backend.IsInitialized());
+    auto snapshot = backend.AcquireBucketEpoch(epoch);
+    EXPECT_FALSE(snapshot);
+    if (!snapshot) {
+        EXPECT_EQ(snapshot.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
+    // Drop the snapshot guard before resuming the probe.
+    if (snapshot) snapshot->unlock();
+    EXPECT_EQ(confirmations, 0);
+    EXPECT_EQ(tracked->read_calls.load(), reads);
+    release.set_value();
+    EXPECT_EQ(status, std::future_status::ready);
+    ASSERT_TRUE(probe.get());
+    EXPECT_TRUE(backend.IsInitialized());
+    EXPECT_TRUE(backend.AcquireBucketEpoch(epoch));
+    EXPECT_EQ(confirmations, 1);
 }
 
 TEST(DistributedStorageBackendRootTest,
