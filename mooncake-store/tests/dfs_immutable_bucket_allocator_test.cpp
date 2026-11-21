@@ -47,6 +47,26 @@ namespace mooncake::test {
 
 namespace {
 
+class ScopedEnvVar {
+   public:
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+        if (const char* previous = ::getenv(name)) previous_value_ = previous;
+        ::setenv(name, value, 1);
+    }
+
+    ~ScopedEnvVar() {
+        if (previous_value_) {
+            ::setenv(name_.c_str(), previous_value_->c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+   private:
+    std::string name_;
+    std::optional<std::string> previous_value_;
+};
+
 class TempDir {
    public:
     explicit TempDir(const std::string& prefix) {
@@ -2917,13 +2937,14 @@ TEST(DfsWriteContextCapabilityTest, SerializeTrueRoundTripsAsSupported) {
     bool parsed = false;
     ASSERT_TRUE(ParseDfsWriteContextCapability(serialized, &parsed));
     EXPECT_TRUE(parsed);
+}
 
 TEST(ImmutableBucketAllocatorTest,
      RecoveryDisabledSkipsMetaIoAndKeepsCountersExact) {
     TempDir tmp("bucket_no_recovery_p0");
     auto config = MakeEvictionConfig(tmp.path(), 4 * kAlignment, 6);
     config.bucket_recovery_enabled = false;
-    config.posix_write_context_enabled = false;
+    ScopedEnvVar write_context("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED", "0");
 
     ImmutableBucketAllocator alloc;
     ASSERT_TRUE(alloc.Init(config));
@@ -3063,6 +3084,7 @@ TEST(DfsWriteContextCapabilityTest, AllocatorPublishesCapabilityFileOnInit) {
     // The published value must match the master's runtime capability, whether
     // or not the private extension is loaded in this process.
     EXPECT_EQ(parsed, alloc.MtimeRefreshOnSeal());
+}
 
 TEST(ImmutableBucketAllocatorTest,
      RecoveryDisabledSkipsAllFlushIoEvenWithWriteContextEnabled) {
@@ -3075,7 +3097,7 @@ TEST(ImmutableBucketAllocatorTest,
     TempDir tmp("bucket_no_recovery_no_flush_io");
     auto config = MakeEvictionConfig(tmp.path(), 2 * kAlignment, 4);
     config.bucket_recovery_enabled = false;
-    config.posix_write_context_enabled = true;
+    ScopedEnvVar write_context("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED", "1");
     config.fs_adapter_type = "posix";
 
     ImmutableBucketAllocator alloc;

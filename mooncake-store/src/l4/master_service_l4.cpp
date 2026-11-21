@@ -749,7 +749,7 @@ void MasterService::ReconcileDfsRootFiles() {
                           sizeof(kDfsRootMarkerPayload) - 1));
     // Heal the write-context capability sidecar if it was removed (e.g. by an
     // operator). Its value is process-deterministic; clients treat an absent
-    // or unparseable file as the safe default, so this only restores the
+    // or unparsable file as the safe default, so this only restores the
     // optimization. A present file (valid or corrupt) is left in place to
     // avoid clobbering on a transient read error; it is republished on the
     // next master restart.
