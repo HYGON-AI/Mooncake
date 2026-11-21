@@ -15,9 +15,13 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -52,6 +56,13 @@ struct DeviceRange {
     uint64_t size;
 };
 
+struct DescriptorBuffer {
+    void* host = nullptr;
+    void* device = nullptr;
+    size_t capacity = 0;
+    size_t slot = 0;
+};
+
 struct StreamSlot {
     ~StreamSlot() {
         if (worker.joinable()) {
@@ -64,12 +75,15 @@ struct StreamSlot {
         }
         if (stream != nullptr) {
             std::unique_lock<std::shared_mutex> lock(HipRuntimeStateMutex());
+            (void)hipSetDevice(ordinal);
             (void)hipStreamDestroy(stream);
             stream = nullptr;
         }
     }
 
     hipStream_t stream = nullptr;
+    int ordinal = -1;
+    DescriptorBuffer idle;
     std::mutex mutex;
     std::condition_variable task_cv;
     std::condition_variable done_cv;
@@ -82,14 +96,19 @@ struct StreamSlot {
 struct DeviceHandle {
     int ordinal = -1;
     std::vector<std::unique_ptr<StreamSlot>> slots;
-    std::mutex descriptors_mutex;
     // Mapped descriptor arrays still referenced by a queued kernel.
-    std::vector<void*> pending_descriptors;
+    std::list<DescriptorBuffer> pending_descriptors;
 };
+
+constexpr size_t kMaxCachedDescriptorBytes = 64 * 1024;
+constexpr size_t kMaxIdleDescriptorBytes = 1024 * 1024;
+// Process-wide cache budget; protected by HipRuntimeStateMutex().
+size_t idle_descriptor_bytes = 0;
 
 struct KernelModule {
     hipModule_t module = nullptr;
     hipFunction_t function = nullptr;
+    hipFunction_t grouped = nullptr;
 };
 
 std::mutex& KernelMutex() {
@@ -126,7 +145,7 @@ std::string KernelPath() {
     // holds it, so a directory is still expanded to the default file name.
     const char* override_path = std::getenv("MC_COPY_KERNEL_PATH");
     if (override_path != nullptr && override_path[0] != '\0') {
-        struct stat info {};
+        struct stat info{};
         if (::stat(override_path, &info) == 0 && S_ISDIR(info.st_mode)) {
             return std::string(override_path) + "/mc_copy_kernel.co";
         }
@@ -145,12 +164,14 @@ std::string KernelPath() {
 }
 
 // Caller must hold the runtime lock and have selected `ordinal`.
-bool LoadKernel(int ordinal, hipFunction_t* out) {
+bool LoadKernel(int ordinal, bool request_grouped, hipFunction_t* out,
+                bool* used_grouped) {
     std::lock_guard<std::mutex> lock(KernelMutex());
     auto& modules = KernelModules();
     auto it = modules.find(ordinal);
     if (it != modules.end()) {
-        *out = it->second.function;
+        *used_grouped = request_grouped && it->second.grouped;
+        *out = *used_grouped ? it->second.grouped : it->second.function;
         return true;
     }
     auto& failures = KernelLoadFailures();
@@ -176,9 +197,25 @@ bool LoadKernel(int ordinal, hipFunction_t* out) {
         failures[ordinal] = true;
         return false;
     }
-    KernelModule loaded{module, function};
-    modules.emplace(ordinal, loaded);
-    *out = function;
+    hipFunction_t grouped = nullptr;
+    hipDeviceProp_t properties{};
+    const bool tuned_device =
+        hipGetDeviceProperties(&properties, ordinal) == hipSuccess &&
+        std::strncmp(properties.gcnArchName, "gfx936", 6) == 0;
+    if (tuned_device &&
+        hipModuleGetFunction(&grouped, module, "MCStoreH2DGroupedKernel") !=
+            hipSuccess) {
+        (void)hipGetLastError();
+        grouped = nullptr;
+    }
+    try {
+        modules.emplace(ordinal, KernelModule{module, function, grouped});
+    } catch (...) {
+        (void)hipModuleUnload(module);
+        return false;
+    }
+    *used_grouped = request_grouped && grouped;
+    *out = *used_grouped ? grouped : function;
     return true;
 }
 
@@ -190,9 +227,8 @@ void StartWorker(int ordinal, StreamSlot* slot) {
         }
         while (true) {
             std::unique_lock<std::mutex> lock(slot->mutex);
-            slot->task_cv.wait(lock, [slot] {
-                return slot->has_task || slot->stopping;
-            });
+            slot->task_cv.wait(
+                lock, [slot] { return slot->has_task || slot->stopping; });
             if (slot->stopping && !slot->has_task) break;
             lock.unlock();
 
@@ -223,6 +259,13 @@ int SyncHandle(DeviceHandle* handle) {
             return MOONCAKE_EXT_STATUS_UNAVAILABLE;
         }
     }
+    // Capture ownership before the stream boundary. A concurrent submission
+    // stays pending for the next sync, even if this sync also waits for it.
+    std::list<DescriptorBuffer> descriptors;
+    {
+        std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
+        descriptors.splice(descriptors.end(), handle->pending_descriptors);
+    }
     for (auto& slot : handle->slots) {
         std::lock_guard<std::mutex> lock(slot->mutex);
         slot->has_task = true;
@@ -236,16 +279,28 @@ int SyncHandle(DeviceHandle* handle) {
         ok = ok && slot->result;
     }
 
-    // Every stream has drained, so no kernel still reads the descriptor
-    // arrays queued since the previous synchronization.
-    std::vector<void*> descriptors;
-    {
-        std::lock_guard<std::mutex> lock(handle->descriptors_mutex);
-        descriptors.swap(handle->pending_descriptors);
+    std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
+    if (hipSetDevice(handle->ordinal) != hipSuccess) {
+        (void)hipGetLastError();
+        ok = false;
     }
-    if (!descriptors.empty()) {
-        std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
-        for (void* descriptor : descriptors) (void)hipHostFree(descriptor);
+    if (!ok) {
+        // A failed sync does not prove that the device stopped reading.
+        handle->pending_descriptors.splice(handle->pending_descriptors.end(),
+                                           descriptors);
+        return MOONCAKE_EXT_STATUS_IO_ERROR;
+    }
+    for (auto& descriptor : descriptors) {
+        auto& idle = handle->slots[descriptor.slot]->idle;
+        if (descriptor.capacity <= kMaxCachedDescriptorBytes &&
+            descriptor.capacity > idle.capacity &&
+            idle_descriptor_bytes - idle.capacity + descriptor.capacity <=
+                kMaxIdleDescriptorBytes) {
+            idle_descriptor_bytes =
+                idle_descriptor_bytes - idle.capacity + descriptor.capacity;
+            std::swap(idle, descriptor);
+        }
+        if (descriptor.host) (void)hipHostFree(descriptor.host);
     }
     return ok ? MOONCAKE_EXT_STATUS_OK : MOONCAKE_EXT_STATUS_IO_ERROR;
 }
@@ -257,43 +312,45 @@ int SyncEntry(void*, void* handle) {
 void* CreateHandle(void*, int device_ordinal, uint32_t stream_count) {
     if (device_ordinal < 0) return nullptr;
     try {
-    auto handle = std::make_unique<DeviceHandle>();
-    handle->ordinal = device_ordinal;
+        auto handle = std::make_unique<DeviceHandle>();
+        handle->ordinal = device_ordinal;
 
-    const uint32_t count =
-        stream_count == 0 ? kDefaultStreamCount : stream_count;
-    handle->slots.reserve(count);
-    {
-        std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
-        int device_count = 0;
-        if (hipGetDeviceCount(&device_count) != hipSuccess ||
-            device_ordinal >= device_count) {
-            (void)hipGetLastError();
-            return nullptr;
-        }
-        if (hipSetDevice(device_ordinal) != hipSuccess) {
-            (void)hipGetLastError();
-            return nullptr;
-        }
-        for (uint32_t i = 0; i < count; ++i) {
-            auto slot = std::make_unique<StreamSlot>();
-            if (hipStreamCreate(&slot->stream) != hipSuccess) {
+        const uint32_t count =
+            stream_count == 0 ? kDefaultStreamCount : stream_count;
+        handle->slots.reserve(count);
+        {
+            std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
+            int device_count = 0;
+            if (hipGetDeviceCount(&device_count) != hipSuccess ||
+                device_ordinal >= device_count) {
                 (void)hipGetLastError();
                 return nullptr;
             }
-            handle->slots.push_back(std::move(slot));
+            if (hipSetDevice(device_ordinal) != hipSuccess) {
+                (void)hipGetLastError();
+                return nullptr;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                auto slot = std::make_unique<StreamSlot>();
+                slot->ordinal = device_ordinal;
+                if (hipStreamCreate(&slot->stream) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return nullptr;
+                }
+                handle->slots.push_back(std::move(slot));
+            }
         }
-    }
-    for (auto& slot : handle->slots) StartWorker(device_ordinal, slot.get());
-    return handle.release();
+        for (auto& slot : handle->slots)
+            StartWorker(device_ordinal, slot.get());
+        return handle.release();
     } catch (...) {
         // Never let a C++ exception cross the C ABI boundary.
         return nullptr;
     }
 }
 
-int SubmitEntry(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
-                size_t range_count, uint32_t stream_key) {
+int SubmitImpl(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
+               size_t range_count, uint32_t stream_key) {
     auto* handle = static_cast<DeviceHandle*>(opaque);
     if (handle == nullptr || handle->slots.empty()) {
         return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
@@ -302,12 +359,19 @@ int SubmitEntry(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
     if (ranges == nullptr) return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
 
     bool all_mapped = true;
+    bool grouped_shape = range_count >= 128;
     for (size_t i = 0; i < range_count; ++i) {
         if (ranges[i].src == nullptr || ranges[i].dst == 0 ||
             ranges[i].size == 0) {
             return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
         }
         if (ranges[i].src_device == nullptr) all_mapped = false;
+        grouped_shape = grouped_shape && ranges[i].size >= 16 * 1024 &&
+                        ranges[i].size <= 64 * 1024 &&
+                        ranges[i].size == ranges[0].size &&
+                        ((ranges[i].dst |
+                          reinterpret_cast<uintptr_t>(ranges[i].src_device)) &
+                         7) == 0;
     }
 
     StreamSlot& slot =
@@ -320,46 +384,68 @@ int SubmitEntry(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
     }
 
     if (all_mapped && range_count >= kKernelMinRanges &&
-        range_count <= UINT32_MAX) {
+        range_count <= UINT32_MAX &&
+        range_count <=
+            std::numeric_limits<size_t>::max() / sizeof(DeviceRange)) {
         hipFunction_t function = nullptr;
-        if (LoadKernel(handle->ordinal, &function)) {
-            void* host_descriptors = nullptr;
-            if (hipHostMalloc(&host_descriptors,
-                              range_count * sizeof(DeviceRange),
-                              hipHostMallocMapped) == hipSuccess) {
-                auto* descriptors =
-                    static_cast<DeviceRange*>(host_descriptors);
-                void* device_descriptors = nullptr;
-                if (hipHostGetDevicePointer(&device_descriptors,
-                                            host_descriptors,
-                                            0) == hipSuccess) {
-                    for (size_t i = 0; i < range_count; ++i) {
-                        descriptors[i] = DeviceRange{
-                            ranges[i].dst,
-                            reinterpret_cast<uint64_t>(ranges[i].src_device),
-                            ranges[i].size};
+        bool grouped_kernel = false;
+        if (LoadKernel(handle->ordinal, grouped_shape, &function,
+                       &grouped_kernel)) {
+            DescriptorBuffer descriptor;
+            std::swap(descriptor, slot.idle);
+            idle_descriptor_bytes -= descriptor.capacity;
+            const size_t descriptor_bytes = range_count * sizeof(DeviceRange);
+            if (descriptor.capacity < descriptor_bytes) {
+                if (descriptor.host) (void)hipHostFree(descriptor.host);
+                descriptor = {};
+                if (hipHostMalloc(&descriptor.host, descriptor_bytes,
+                                  hipHostMallocMapped) == hipSuccess) {
+                    descriptor.capacity = descriptor_bytes;
+                    if (hipHostGetDevicePointer(&descriptor.device,
+                                                descriptor.host,
+                                                0) != hipSuccess) {
+                        (void)hipGetLastError();
+                        (void)hipHostFree(descriptor.host);
+                        descriptor = {};
                     }
-                    uint64_t count = range_count;
-                    void* args[] = {&device_descriptors, &count};
-                    const hipError_t launch = hipModuleLaunchKernel(
-                        function, static_cast<unsigned int>(range_count), 1, 1,
-                        kKernelThreads, 1, 1, 0, slot.stream, args, nullptr);
-                    if (launch == hipSuccess) {
-                        {
-                            std::lock_guard<std::mutex> lock(
-                                handle->descriptors_mutex);
-                            handle->pending_descriptors.push_back(
-                                host_descriptors);
-                        }
-                        return MOONCAKE_EXT_STATUS_OK;
-                    }
-                    (void)hipGetLastError();
                 } else {
                     (void)hipGetLastError();
                 }
-                (void)hipHostFree(host_descriptors);
-            } else {
+            }
+            if (descriptor.host) {
+                descriptor.slot =
+                    static_cast<size_t>(stream_key) % handle->slots.size();
+                auto* descriptors = static_cast<DeviceRange*>(descriptor.host);
+                for (size_t i = 0; i < range_count; ++i) {
+                    descriptors[i] = DeviceRange{
+                        ranges[i].dst,
+                        reinterpret_cast<uint64_t>(ranges[i].src_device),
+                        ranges[i].size};
+                }
+                uint64_t count = range_count;
+                void* device_descriptors = descriptor.device;
+                void* args[] = {&device_descriptors, &count};
+                const size_t blocks =
+                    grouped_kernel
+                        ? std::min<size_t>((range_count + 3) / 4, 32)
+                        : range_count;
+                // Allocate tracking before launch so exceptions cannot
+                // orphan descriptors already being read by the device.
+                try {
+                    handle->pending_descriptors.push_back(descriptor);
+                } catch (...) {
+                    (void)hipHostFree(descriptor.host);
+                    return MOONCAKE_EXT_STATUS_IO_ERROR;
+                }
+                const hipError_t launch = hipModuleLaunchKernel(
+                    function, static_cast<unsigned int>(blocks), 1, 1,
+                    kKernelThreads, 1, 1, 0, slot.stream, args, nullptr);
+                if (launch == hipSuccess) {
+                    return MOONCAKE_EXT_STATUS_OK;
+                }
+                handle->pending_descriptors.pop_back();
                 (void)hipGetLastError();
+                (void)hipHostFree(descriptor.host);
             }
         }
     }
@@ -367,8 +453,7 @@ int SubmitEntry(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
     bool ok = true;
     for (size_t i = 0; i < range_count; ++i) {
         if (hipMemcpyAsync(reinterpret_cast<void*>(ranges[i].dst),
-                           ranges[i].src, ranges[i].size,
-                           hipMemcpyHostToDevice,
+                           ranges[i].src, ranges[i].size, hipMemcpyHostToDevice,
                            slot.stream) != hipSuccess) {
             (void)hipGetLastError();
             ok = false;
@@ -377,10 +462,28 @@ int SubmitEntry(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
     return ok ? MOONCAKE_EXT_STATUS_OK : MOONCAKE_EXT_STATUS_IO_ERROR;
 }
 
+int SubmitEntry(void* user_data, void* opaque,
+                const mooncake_ahe_copy_range* ranges, size_t range_count,
+                uint32_t stream_key) {
+    try {
+        return SubmitImpl(user_data, opaque, ranges, range_count, stream_key);
+    } catch (...) {
+        return MOONCAKE_EXT_STATUS_IO_ERROR;
+    }
+}
+
 void DestroyEntry(void*, void* opaque) {
     auto* handle = static_cast<DeviceHandle*>(opaque);
     if (handle == nullptr) return;
-    (void)SyncHandle(handle);
+    if (SyncHandle(handle) != MOONCAKE_EXT_STATUS_OK) return;
+    {
+        std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
+        (void)hipSetDevice(handle->ordinal);
+        for (auto& slot : handle->slots) {
+            idle_descriptor_bytes -= slot->idle.capacity;
+            if (slot->idle.host) (void)hipHostFree(slot->idle.host);
+        }
+    }
     delete handle;
 }
 
@@ -399,8 +502,8 @@ int AllocMapped(void*, int device_ordinal, uint64_t size, void** host_ptr,
         return MOONCAKE_EXT_STATUS_IO_ERROR;
     }
     void* host = nullptr;
-    if (hipHostMalloc(&host, static_cast<size_t>(size),
-                      hipHostMallocMapped) != hipSuccess) {
+    if (hipHostMalloc(&host, static_cast<size_t>(size), hipHostMallocMapped) !=
+        hipSuccess) {
         (void)hipGetLastError();
         return MOONCAKE_EXT_STATUS_IO_ERROR;
     }
