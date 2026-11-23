@@ -425,10 +425,21 @@ int SubmitImpl(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
                 uint64_t count = range_count;
                 void* device_descriptors = descriptor.device;
                 void* args[] = {&device_descriptors, &count};
-                const size_t blocks =
-                    grouped_kernel
-                        ? std::min<size_t>((range_count + 3) / 4, 32)
-                        : range_count;
+                size_t blocks = range_count;
+                if (grouped_kernel) {
+                    constexpr size_t kGroupsPerBlock = kKernelThreads / 64;
+                    constexpr size_t kTargetBlocks = 32;
+                    constexpr size_t kWorkers = kGroupsPerBlock * kTargetBlocks;
+                    blocks = std::min<size_t>(
+                        1 + (range_count - 1) / kGroupsPerBlock, kTargetBlocks);
+                    const size_t tail = range_count % kWorkers;
+                    if (range_count > kWorkers && tail &&
+                        tail <= kTargetBlocks) {
+                        const size_t rounds = range_count / kWorkers;
+                        blocks =
+                            1 + (range_count - 1) / (kGroupsPerBlock * rounds);
+                    }
+                }
                 // Allocate tracking before launch so exceptions cannot
                 // orphan descriptors already being read by the device.
                 try {
