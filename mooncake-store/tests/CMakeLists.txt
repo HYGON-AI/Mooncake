@@ -60,6 +60,8 @@ if(NOT WIN32)
     PRIVATE FAKE_DFE_PROVIDER_DIR="$<TARGET_FILE_DIR:fake_dfe_provider>")
   add_dependencies(extension_loader_test fake_dfe_provider)
 endif()
+add_store_test(dfs_probe_gc_test dfs_probe_gc_test.cpp)
+add_store_test(dfs_probe_gc_test dfs_probe_gc_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
