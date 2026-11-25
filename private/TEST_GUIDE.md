@@ -254,6 +254,7 @@ grep -E "dfe_provider|ahe_provider" master.log client.log
 export MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT=0        # 退回旧紧凑布局
 export MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=0      # 关闭读合并
 export MOONCAKE_DFS_BATCH_READ_THREADS=32           # 读并发上限
+export MOONCAKE_DFS_BATCH_READ_STRIDE=2             # 合并读任务交错步长，1 为顺序
 ```
 
 ### 6.1 1209 功能迁入回归

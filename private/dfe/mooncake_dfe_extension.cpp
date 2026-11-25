@@ -204,18 +204,18 @@ class WorkerPool {
             std::lock_guard<std::mutex> lock(mutex_);
             for (; queued < jobs.size(); ++queued) {
                 try {
-                    std::function<void()> wrapper =
-                        [job = jobs[queued], state]() {
-                            try {
-                                job();
-                            } catch (...) {
-                                // Never let a job escape: a thrown exception
-                                // must still settle the batch, otherwise Run
-                                // would wait forever.
-                            }
-                            std::lock_guard<std::mutex> done(state->mutex);
-                            if (--state->remaining == 0) state->cv.notify_all();
-                        };
+                    std::function<void()> wrapper = [job = jobs[queued],
+                                                     state]() {
+                        try {
+                            job();
+                        } catch (...) {
+                            // Never let a job escape: a thrown exception
+                            // must still settle the batch, otherwise Run
+                            // would wait forever.
+                        }
+                        std::lock_guard<std::mutex> done(state->mutex);
+                        if (--state->remaining == 0) state->cv.notify_all();
+                    };
                     queue_.push_back(std::move(wrapper));
                 } catch (...) {
                     // Allocation failed while enqueuing. Keep the jobs that
@@ -324,13 +324,13 @@ bool PositionalIo(Run& run, bool write, int* io_errno) {
         }
         ssize_t transferred = 0;
         do {
-            transferred =
-                write ? ::pwritev(run.fd, pending.data(),
-                                  static_cast<int>(pending.size()),
-                                  static_cast<off_t>(run.offset + done))
-                      : ::preadv(run.fd, pending.data(),
-                                 static_cast<int>(pending.size()),
-                                 static_cast<off_t>(run.offset + done));
+            transferred = write
+                              ? ::pwritev(run.fd, pending.data(),
+                                          static_cast<int>(pending.size()),
+                                          static_cast<off_t>(run.offset + done))
+                              : ::preadv(run.fd, pending.data(),
+                                         static_cast<int>(pending.size()),
+                                         static_cast<off_t>(run.offset + done));
         } while (transferred < 0 && errno == EINTR);
         if (transferred <= 0) {
             *io_errno = transferred < 0 ? errno : 0;
@@ -373,9 +373,8 @@ bool DirectIo(Run& run, bool write, int* io_errno) {
         if (aligned) return PositionalIo(run, write, io_errno);
     }
     void* raw = nullptr;
-    const int alloc_error =
-        ::posix_memalign(&raw, kDirectAlignment,
-                         static_cast<size_t>(run.total));
+    const int alloc_error = ::posix_memalign(&raw, kDirectAlignment,
+                                             static_cast<size_t>(run.total));
     if (alloc_error != 0) {
         // posix_memalign returns the error number instead of setting errno.
         *io_errno = alloc_error;
@@ -434,14 +433,14 @@ int ExecuteRun(Run& run, bool write, int* io_errno) {
             return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
         }
         return DirectIo(run, write, io_errno) ? MOONCAKE_EXT_STATUS_OK
-                                             : MOONCAKE_EXT_STATUS_IO_ERROR;
+                                              : MOONCAKE_EXT_STATUS_IO_ERROR;
     }
     return PositionalIo(run, write, io_errno) ? MOONCAKE_EXT_STATUS_OK
                                               : MOONCAKE_EXT_STATUS_IO_ERROR;
 }
 
 int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
-            mooncake_ext_io_result* results, size_t request_count) {
+                mooncake_ext_io_result* results, size_t request_count) {
     if (requests == nullptr || results == nullptr) {
         return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
     }
@@ -508,7 +507,29 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
     std::vector<int> run_errno(runs.size(), 0);
     std::vector<std::function<void()>> jobs;
     jobs.reserve(runs.size());
-    for (size_t i = 0; i < runs.size(); ++i) {
+    // Keep mainline's interleaved claim order after moving merged reads into
+    // the provider. Write runs retain their sequential ordering.
+    const size_t stride =
+        write || !MergingAllowed() || runs.empty()
+            ? 1
+            : std::min<size_t>(
+                  ReadPositiveEnv("MOONCAKE_DFS_BATCH_READ_STRIDE", 2),
+                  std::min<size_t>(256, runs.size()));
+    const size_t short_lane_size = runs.size() / stride;
+    const size_t long_lane_count = runs.size() % stride;
+    const size_t long_lane_slots = long_lane_count * (short_lane_size + 1);
+    for (size_t slot = 0; slot < runs.size(); ++slot) {
+        size_t i = slot;
+        if (stride > 1) {
+            if (slot < long_lane_slots) {
+                i = slot / (short_lane_size + 1) +
+                    (slot % (short_lane_size + 1)) * stride;
+            } else {
+                const size_t short_slot = slot - long_lane_slots;
+                i = long_lane_count + short_slot / short_lane_size +
+                    (short_slot % short_lane_size) * stride;
+            }
+        }
         jobs.push_back([&, i]() {
             int status = MOONCAKE_EXT_STATUS_IO_ERROR;
             int status_errno = 0;
@@ -522,8 +543,7 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
                 status_errno = 0;
             }
             run_status[i] = status;
-            run_errno[i] =
-                status == MOONCAKE_EXT_STATUS_OK ? 0 : status_errno;
+            run_errno[i] = status == MOONCAKE_EXT_STATUS_OK ? 0 : status_errno;
         });
     }
     if (write) {
