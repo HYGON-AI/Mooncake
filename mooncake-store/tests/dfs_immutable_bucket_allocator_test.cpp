@@ -171,6 +171,7 @@ DistributedStorageConfig MakeBucketConfig(const std::string& fsdir,
     config.fs_adapter_type = "posix";
     config.allocator_type = DfsAllocatorType::BUCKET;
     config.bucket_capacity = bucket_capacity;
+    config.bucket_recovery_enabled = true;
     config.max_bucket_count = max_bucket_count;
     config.ready_bucket_target = 0;
     config.alignment = kAlignment;
@@ -2763,6 +2764,7 @@ TEST(DfsWriteContextCapabilityTest, SerializeTrueRoundTripsAsSupported) {
     bool parsed = false;
     ASSERT_TRUE(ParseDfsWriteContextCapability(serialized, &parsed));
     EXPECT_TRUE(parsed);
+
 TEST(ImmutableBucketAllocatorTest,
      RecoveryDisabledSkipsMetaIoAndKeepsCountersExact) {
     TempDir tmp("bucket_no_recovery_p0");
