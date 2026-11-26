@@ -2067,7 +2067,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
             candidate.shard_idx = static_cast<int>(bucket_id);
             candidate.offset = layout->offset;
             candidate.descriptor =
-                MakeBucketDescriptor(BucketDataPath(bucket_id), *layout,
+                MakeBucketDescriptor(std::string{}, *layout,
                                      bucket_id, entry.generation);
             candidates.push_back(std::move(candidate));
         }
@@ -2189,10 +2189,10 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
             candidate.key = key;
             candidate.shard_idx = static_cast<int>(victim->bucket_id);
             candidate.offset = layout->offset;
-            // Byte-identical to what Allocate handed out, so the master can
-            // match replica metadata field by field.
+            // Omit file_path on eviction candidates to avoid per-key heap
+            // allocations; integer layout fields uniquely identify the slot.
             candidate.descriptor =
-                MakeBucketDescriptor(BucketDataPath(victim->bucket_id), *layout,
+                MakeBucketDescriptor(std::string{}, *layout,
                                      victim->bucket_id, entry.generation);
             candidates.push_back(std::move(candidate));
         }
