@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -55,7 +56,8 @@ std::unique_ptr<ObjectMetadata> MakeEnvelope(size_t length,
                                              std::vector<Replica>&& replicas) {
     return std::make_unique<ObjectMetadata>(
         UUID{1, 2}, kWriteTime, length, std::move(replicas), std::nullopt,
-        false, ObjectDataType::UNKNOWN, std::string(kGroupId));
+        false, ObjectDataType::UNKNOWN, std::string(kGroupId), TenantId(),
+        "part-test-key");
 }
 
 }  // namespace
@@ -157,34 +159,41 @@ TEST(ObjectPartTest, OneReplicaStaysInsideThePart) {
     EXPECT_LT(replica, part_begin + sizeof(ObjectPart));
 }
 
-TEST(ObjectPartTest, ShrinksBackInsideThePartAfterSpill) {
-    ObjectPart part(
-        kObjectLength,
-        MakeDiskReplicas({ReplicaStatus::PROCESSING, ReplicaStatus::COMPLETE}));
+TEST(ObjectPartTest, KeepsTheSurvivingReplicaInlineAfterGrowingAndShrinking) {
+    ObjectPart part(kObjectLength, {});
+    part.AddReplicas(MakeDiskReplicas({ReplicaStatus::PROCESSING}));
+    const ReplicaID first = part.replicas().front().id();
+
+    auto added = MakeDiskReplicas({ReplicaStatus::COMPLETE});
+    const ReplicaID second = added.front().id();
+    part.AddReplicas(std::move(added));
     ASSERT_EQ(part.replicas().size(), 2u);
+    EXPECT_EQ(part.replicas()[0].id(), first);
+    EXPECT_EQ(part.replicas()[1].id(), second);
 
-    const auto part_begin = reinterpret_cast<std::uintptr_t>(&part);
-    const auto spilled =
-        reinterpret_cast<std::uintptr_t>(part.replicas().data());
-    EXPECT_TRUE(spilled < part_begin ||
-                spilled >= part_begin + sizeof(ObjectPart));
-
-    auto popped = part.PopReplicas(&Replica::fn_is_processing);
-    ASSERT_EQ(popped.size(), 1u);
+    auto removed = part.PopReplicas(&Replica::fn_is_processing);
+    ASSERT_EQ(removed.size(), 1u);
+    EXPECT_EQ(removed.front().id(), first);
     ASSERT_EQ(part.replicas().size(), 1u);
-
-    const auto shrunk =
+    EXPECT_EQ(part.replicas().front().id(), second);
+    const auto address =
         reinterpret_cast<std::uintptr_t>(part.replicas().data());
-    EXPECT_GE(shrunk, part_begin);
-    EXPECT_LT(shrunk, part_begin + sizeof(ObjectPart));
+    const auto begin = reinterpret_cast<std::uintptr_t>(&part);
+    EXPECT_GE(address, begin);
+    EXPECT_LT(address, begin + sizeof(part));
 
-    auto remaining = part.PopReplicas();
-    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_TRUE(part.PopReplicas(&Replica::fn_is_processing).empty());
+    removed = part.PopReplicas(&Replica::fn_is_completed);
+    ASSERT_EQ(removed.size(), 1u);
+    EXPECT_EQ(removed.front().id(), second);
     EXPECT_TRUE(part.replicas().empty());
-    const auto empty_ptr =
+
+    part.AddReplicas(MakeDiskReplicas({ReplicaStatus::COMPLETE}));
+    ASSERT_EQ(part.replicas().size(), 1u);
+    const auto re_inlined =
         reinterpret_cast<std::uintptr_t>(part.replicas().data());
-    EXPECT_GE(empty_ptr, part_begin);
-    EXPECT_LT(empty_ptr, part_begin + sizeof(ObjectPart));
+    EXPECT_GE(re_inlined, begin);
+    EXPECT_LT(re_inlined, begin + sizeof(part));
 }
 
 TEST(EnvelopePartTest, TheEnvelopeReadsAndWritesItsSinglePart) {
@@ -196,6 +205,8 @@ TEST(EnvelopePartTest, TheEnvelopeReadsAndWritesItsSinglePart) {
     // envelope's own operations answer with what that part holds.
     const ObjectPart& part = metadata->GetPart(0);
     EXPECT_EQ(&metadata->MutablePart(0), &part);
+    EXPECT_THROW(metadata->GetPart(1), std::out_of_range);
+    EXPECT_THROW(metadata->MutablePart(1), std::out_of_range);
     EXPECT_EQ(part.length(), kObjectLength);
     EXPECT_EQ(*part.checksum(), kChecksum);
     EXPECT_EQ(metadata->TotalLength(), part.length());
