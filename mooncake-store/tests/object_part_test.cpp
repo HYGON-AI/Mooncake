@@ -157,6 +157,36 @@ TEST(ObjectPartTest, OneReplicaStaysInsideThePart) {
     EXPECT_LT(replica, part_begin + sizeof(ObjectPart));
 }
 
+TEST(ObjectPartTest, ShrinksBackInsideThePartAfterSpill) {
+    ObjectPart part(
+        kObjectLength,
+        MakeDiskReplicas({ReplicaStatus::PROCESSING, ReplicaStatus::COMPLETE}));
+    ASSERT_EQ(part.replicas().size(), 2u);
+
+    const auto part_begin = reinterpret_cast<std::uintptr_t>(&part);
+    const auto spilled =
+        reinterpret_cast<std::uintptr_t>(part.replicas().data());
+    EXPECT_TRUE(spilled < part_begin ||
+                spilled >= part_begin + sizeof(ObjectPart));
+
+    auto popped = part.PopReplicas(&Replica::fn_is_processing);
+    ASSERT_EQ(popped.size(), 1u);
+    ASSERT_EQ(part.replicas().size(), 1u);
+
+    const auto shrunk =
+        reinterpret_cast<std::uintptr_t>(part.replicas().data());
+    EXPECT_GE(shrunk, part_begin);
+    EXPECT_LT(shrunk, part_begin + sizeof(ObjectPart));
+
+    auto remaining = part.PopReplicas();
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_TRUE(part.replicas().empty());
+    const auto empty_ptr =
+        reinterpret_cast<std::uintptr_t>(part.replicas().data());
+    EXPECT_GE(empty_ptr, part_begin);
+    EXPECT_LT(empty_ptr, part_begin + sizeof(ObjectPart));
+}
+
 TEST(EnvelopePartTest, TheEnvelopeReadsAndWritesItsSinglePart) {
     auto metadata = MakeEnvelope(kObjectLength,
                                  MakeDiskReplicas({ReplicaStatus::COMPLETE}));

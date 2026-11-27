@@ -73,6 +73,7 @@ class ObjectPart {
             std::move(partition_point, replicas_.end(),
                       std::back_inserter(popped_replicas));
             replicas_.erase(partition_point, replicas_.end());
+            ShrinkReplicasToInlineIfPossible();
         }
 
         return popped_replicas;
@@ -84,6 +85,7 @@ class ObjectPart {
         std::move(replicas_.begin(), replicas_.end(),
                   std::back_inserter(popped_replicas));
         replicas_.clear();
+        ShrinkReplicasToInlineIfPossible();
         return popped_replicas;
     }
 
@@ -93,6 +95,14 @@ class ObjectPart {
     }
 
    private:
+    void ShrinkReplicasToInlineIfPossible() {
+        // Erase/clear on small_vector keeps any spilled heap buffer; pull a
+        // lone survivor (or empty vector) back inline to release heap memory.
+        if (replicas_.size() <= 1 && replicas_.capacity() > 1) {
+            replicas_.shrink_to_fit();
+        }
+    }
+
     const size_t length_;
     std::optional<uint64_t> checksum_;
     boost::container::small_vector<Replica, 1> replicas_;
