@@ -1616,7 +1616,7 @@ TEST_F(FileStorageTest, ExplicitBucketDfsResourcesDoNotReadDfsEnvironment) {
     EXPECT_EQ(legacy_storage.ReadArenaWait(), std::chrono::milliseconds(23));
 }
 
-TEST_F(FileStorageTest, MasterDfsRootSelectionIsExplicitAndInstanceScoped) {
+TEST_F(FileStorageTest, MasterDfsRootSelectionIgnoresLegacyRootSwitch) {
     DfsOptionsEnvGuard env;
     const auto root = data_path + "/master-root";
     fs::create_directories(root);
@@ -1652,8 +1652,51 @@ TEST_F(FileStorageTest, MasterDfsRootSelectionIsExplicitAndInstanceScoped) {
     ASSERT_TRUE(legacy);
     env.Set("MOONCAKE_DFS_USE_MASTER_ROOT_DIR", "false");
     EXPECT_EQ((*enabled)->GetDfsRootDirOverride(), root);
-    EXPECT_TRUE((*disabled)->GetDfsRootDirOverride().empty());
+    EXPECT_EQ((*disabled)->GetDfsRootDirOverride(), root);
     EXPECT_EQ((*legacy)->GetDfsRootDirOverride(), root);
+}
+
+TEST_F(FileStorageTest, InitPropagatesMismatchedDfsRootIdentity) {
+    DfsOptionsEnvGuard env;
+    const auto master_root = data_path + "/identity-master";
+    const auto local_root = data_path + "/identity-local";
+    fs::create_directories(master_root);
+    fs::create_directories(local_root);
+    env.Set("MOONCAKE_ENABLE_DFS", "1");
+    env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    env.Set("MOONCAKE_DFS_ROOT_DIR", master_root);
+    env.Set("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    env.Set("MOONCAKE_DFS_BUCKET_CAPACITY", "1048576");
+    env.Set("MOONCAKE_DFS_MAX_BUCKET_COUNT", "16");
+    env.Set("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_root_fs_dir("")
+                                 .build()));
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                  std::nullopt, master.master_address());
+    ASSERT_TRUE(created);
+    auto client = *created;
+    ASSERT_FALSE(client->GetDfsRootIdentity().empty());
+    std::ofstream(local_root + "/" + kDfsRootIdentityFileName) << "wrong";
+    FileStorageConfig config;
+    config.storage_backend_type = StorageBackendType::kDistributed;
+    config.storage_filepath = local_root;
+    config.local_buffer_size = 1024 * 1024;
+    config.unified_buffer_size = 0;
+    DfsBackendOptions options;
+    options.storage.fsdir = local_root;
+    options.storage.fs_adapter_type = "posix";
+    options.storage.bucket_capacity = 1024 * 1024;
+    options.storage.batch_read_threads = 1;
+    options.root_identity = client->GetDfsRootIdentity();
+    config.dfs_options = options;
+    FileStorage storage(config, client, endpoint);
+    auto result = storage.Init();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(FileStorageTest, ExplicitDescriptorRootSurvivesClientBinding) {

@@ -1235,7 +1235,7 @@ TEST(DistributedStorageBackendRootTest,
 
     auto init_result = backend.Init();
     ASSERT_FALSE(init_result.has_value());
-    EXPECT_EQ(init_result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_EQ(init_result.error(), ErrorCode::INVALID_PARAMS);
     EXPECT_FALSE(backend.ProbeRead().has_value());
     EXPECT_FALSE(backend.ProbeWrite().has_value());
     EXPECT_TRUE(std::filesystem::is_empty(empty_root));
@@ -1258,7 +1258,7 @@ TEST(DistributedStorageBackendRootTest,
 
     auto init_result = backend.Init();
     ASSERT_FALSE(init_result.has_value());
-    EXPECT_EQ(init_result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_EQ(init_result.error(), ErrorCode::INVALID_PARAMS);
     EXPECT_FALSE(backend.ProbeWrite().has_value());
     EXPECT_EQ(std::distance(std::filesystem::directory_iterator(root.path()),
                             std::filesystem::directory_iterator{}),
@@ -1268,6 +1268,38 @@ TEST(DistributedStorageBackendRootTest,
     const std::string contents((std::istreambuf_iterator<char>(marker)),
                                std::istreambuf_iterator<char>());
     EXPECT_EQ(contents, wrong_identity);
+}
+
+TEST(DistributedStorageBackendRootTest, SameLengthWrongIdentityIsInvalid) {
+    BucketTempDir root("dfs_bucket_wrong_identity_contents");
+    std::string wrong_identity = kTestDfsRootIdentity;
+    ASSERT_FALSE(wrong_identity.empty());
+    wrong_identity[0] ^= 1;
+    WriteTestDfsRootIdentity(root.path(), wrong_identity);
+    auto config = MakeBucketConfig(root.path());
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    DistributedStorageBackend backend(file_config, config,
+                                      std::make_unique<PosixFsAdapter>(),
+                                      kTestDfsRootIdentity);
+    auto result = backend.Init();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST(DistributedStorageBackendRootTest, OversizedExpectedIdentityIsInvalid) {
+    BucketTempDir root("dfs_bucket_oversized_identity");
+    auto config = MakeBucketConfig(root.path());
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    DistributedStorageBackend backend(
+        file_config, config, std::make_unique<PosixFsAdapter>(),
+        std::string(kMaxDfsRootIdentitySize + 1, 'x'));
+    auto result = backend.Init();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST(DistributedStorageBackendRootTest,

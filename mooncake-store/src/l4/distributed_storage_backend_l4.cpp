@@ -83,10 +83,13 @@ DistributedStorageBackend::TryEnsureInitialized() {
 tl::expected<void, ErrorCode>
 DistributedStorageBackend::ValidateRootIdentity() const {
     if (UsesObjectStorage()) return {};
-    if (expected_root_identity_.empty() ||
-        expected_root_identity_.size() > kMaxDfsRootIdentitySize ||
-        !fs_adapter_) {
+    // An empty identity can mean the Master has not finished DFS recovery;
+    // retain the retry path until it can provide the identity.
+    if (expected_root_identity_.empty() || !fs_adapter_) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
+    if (expected_root_identity_.size() > kMaxDfsRootIdentitySize) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
     std::vector<char> contents(expected_root_identity_.size() + 1);
@@ -94,10 +97,19 @@ DistributedStorageBackend::ValidateRootIdentity() const {
         root_dir_ + "/" + kDfsRootIdentityFileName;
     auto read_result = fs_adapter_->ReadFile(
         marker_path, contents.data(), contents.size());
-    if (!read_result || *read_result != expected_root_identity_.size() ||
+    if (!read_result) {
+        // A missing startup marker is a configuration error. Once initialized,
+        // retain the unavailable/retry path for a temporarily lost mount.
+        if (read_result.error() == ErrorCode::FILE_NOT_FOUND &&
+            !initialized_.load(std::memory_order_acquire)) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
+    if (*read_result != expected_root_identity_.size() ||
         std::memcmp(contents.data(), expected_root_identity_.data(),
                     expected_root_identity_.size()) != 0) {
-        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return {};
 }

@@ -165,8 +165,9 @@ class Client {
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
     int SetServiceEndpoint(const std::string& endpoint);
     void RecordServiceReadFailure(ReplicaType replica_type);
-    const std::string& GetDfsRootIdentity() const {
-        return dfs_root_identity_;
+    const std::string& GetDfsRootIdentity() const { return dfs_root_identity_; }
+    const std::optional<DfsBackendOptions>& GetMasterDfsOptions() const {
+        return master_dfs_options_;
     }
     tl::expected<std::string, ErrorCode> FetchDfsRootIdentity();
     std::string GetDfsRootDirOverride() const;
@@ -1467,6 +1468,7 @@ class Client {
     // Client identification
     const UUID client_id_;
     std::string dfs_root_identity_;
+    std::optional<DfsBackendOptions> master_dfs_options_;
 
     // Client-side metrics. Shared rather than unique because the DFS I/O
     // observer captures a reference to it: a timed-out BatchGet keeps running

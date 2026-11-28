@@ -454,7 +454,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
     }
     auto init_storage_backend_result = storage_backend_->Init();
     if (!init_storage_backend_result) {
-        if (!distributed_backend_) {
+        if (!distributed_backend_ ||
+            init_storage_backend_result.error() == ErrorCode::INVALID_PARAMS) {
             LOG(ERROR) << "Failed to init storage backend: "
                        << init_storage_backend_result.error();
             return init_storage_backend_result;
