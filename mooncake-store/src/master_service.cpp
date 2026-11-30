@@ -4989,8 +4989,7 @@ std::optional<ErrorCode> MasterService::RejectStaleDfsCompletion(
         [&saw_dfs_replica, &generation_matches,
          expected](const Replica& replica) {
             saw_dfs_replica = true;
-            if (replica.get_dfs_descriptor().AllocationGeneration() ==
-                expected) {
+            if (replica.get_dfs_data().allocation_generation == expected) {
                 generation_matches = true;
             }
         });
@@ -5581,8 +5580,7 @@ auto MasterService::InsertMetadata(
                     << nof_desc.buffer_descriptor.transport_endpoint_;
         } else if (replica.is_dfs_replica()) {
             const auto& dfs_desc = desc.get_dfs_descriptor();
-            VLOG(1) << "Replica #" << ++i << ": dfs_file=" << dfs_desc.file_path
-                    << ", offset=" << dfs_desc.offset
+            VLOG(1) << "Replica #" << ++i << ": offset=" << dfs_desc.offset
                     << ", shard_idx=" << dfs_desc.shard_idx;
         }
     }
@@ -5924,8 +5922,7 @@ auto MasterService::PutEndWithGeneration(
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
             if (replica.is_dfs_replica() && dfs_allocator_) {
-                const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
+                dfs_allocator_->UpdateAccess(key, replica.get_dfs_descriptor());
             }
         });
 
@@ -8203,8 +8200,7 @@ void MasterService::FreeDfsReplicas(const std::string& key,
     if (!dfs_allocator_) return;
     for (const auto& replica : replicas) {
         if (!replica.is_dfs_replica()) continue;
-        const auto& desc = replica.get_dfs_descriptor();
-        dfs_allocator_->Free(key, desc);
+        dfs_allocator_->Free(key, replica.get_dfs_descriptor());
     }
 }
 
@@ -8327,11 +8323,11 @@ bool MasterService::RunBucketDfsEvictionInternal(
         auto matches_candidate = [](const Replica& replica,
             const DfsAllocatorInterface::EvictionCandidate& candidate) {
             if (!replica.is_dfs_replica()) return false;
-            const auto& desc = replica.get_dfs_descriptor();
-            return desc.shard_idx == candidate.descriptor.shard_idx &&
-                   desc.offset == candidate.descriptor.offset &&
-                   desc.object_size == candidate.descriptor.object_size &&
-                   desc.aligned_size == candidate.descriptor.aligned_size;
+            const auto& data = replica.get_dfs_data();
+            return data.shard_idx == candidate.descriptor.shard_idx &&
+                   data.offset == candidate.descriptor.offset &&
+                   data.object_size == candidate.descriptor.object_size &&
+                   data.aligned_size == candidate.descriptor.aligned_size;
         };
         const auto acceptable = [&](const ObjectMetadata& metadata,
             const route::ObjectState& state,
@@ -8755,10 +8751,10 @@ void MasterService::RunShardDfsEviction() {
 
         auto matches_candidate = [](const Replica& replica,
                                     const auto& candidate) {
-            return replica.is_dfs_replica() &&
-                   replica.get_dfs_descriptor().shard_idx ==
-                       candidate.shard_idx &&
-                   replica.get_dfs_descriptor().offset == candidate.offset;
+            if (!replica.is_dfs_replica()) return false;
+            const auto& data = replica.get_dfs_data();
+            return data.shard_idx == candidate.shard_idx &&
+                   data.offset == candidate.offset;
         };
 
         auto now = std::chrono::system_clock::now();

@@ -1301,13 +1301,11 @@ struct HttpLocalDiskReplicaInfo {
 };
 
 struct HttpDfsReplicaInfo {
-    std::string file_path;
     uint64_t offset = 0;
     uint64_t object_size = 0;
     uint64_t aligned_size = 0;
     int shard_idx = 0;
-    YLT_REFL(HttpDfsReplicaInfo, file_path, offset, object_size, aligned_size,
-             shard_idx);
+    YLT_REFL(HttpDfsReplicaInfo, offset, object_size, aligned_size, shard_idx);
 };
 
 struct HttpBatchQueryKeyResult {
@@ -1400,8 +1398,7 @@ void MasterAdminServer::HandleBatchQueryKeys(
                     }
                     auto& d = replica.get_dfs_descriptor();
                     item.dfs_values->emplace_back(
-                        HttpDfsReplicaInfo{d.file_path,
-                                           d.offset,
+                        HttpDfsReplicaInfo{d.offset,
                                            d.object_size,
                                            d.aligned_size,
                                            d.shard_idx});

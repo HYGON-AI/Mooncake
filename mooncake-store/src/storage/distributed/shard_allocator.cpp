@@ -316,8 +316,7 @@ tl::expected<DistributedFSDescriptor, ErrorCode> ShardAllocator::Allocate(
             std::make_shared<OffsetAllocationHandle>(std::move(*handle));
         shard.offset_to_handle[alloc_offset] = {key, std::move(alloc_handle),
                                                 reserved_bytes};
-        return DistributedFSDescriptor{shard.path, alloc_offset, size,
-                                       aligned_size,
+        return DistributedFSDescriptor{alloc_offset, size, aligned_size,
                                        static_cast<int>(shard_idx)};
     }
     return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);

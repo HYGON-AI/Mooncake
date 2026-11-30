@@ -211,6 +211,7 @@ class DistributedStorageBackend
     };
     struct DfsIoOp;
 
+    tl::expected<std::string, ErrorCode> ResolveShardFilePath(int shard_idx);
     tl::expected<ShardFile*, ErrorCode> GetOrOpenShard(
         const DistributedFSDescriptor& descriptor, bool write);
     // Validates that file_path is a shard file of the expected capacity located

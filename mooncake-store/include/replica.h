@@ -380,7 +380,6 @@ struct LocalDiskReplicaData {
 };
 
 struct DistributedFSDescriptor {
-    std::string file_path;
     uint64_t offset = 0;
     uint64_t object_size = 0;
     uint64_t aligned_size = 0;
@@ -406,13 +405,45 @@ struct DistributedFSDescriptor {
     uint64_t AllocationGeneration() const {
         return allocation_generation.value_or(0);
     }
-    YLT_REFL(DistributedFSDescriptor, file_path, offset, object_size,
-             aligned_size, shard_idx, master_epoch, allocation_generation);
+    YLT_REFL(DistributedFSDescriptor, offset, object_size, aligned_size,
+             shard_idx, master_epoch, allocation_generation);
 };
 
 struct DfsReplicaData {
-    DistributedFSDescriptor descriptor;
+    uint64_t offset = 0;
+    uint64_t object_size = 0;
+    uint64_t aligned_size = 0;
+    uint64_t allocation_generation = 0;
+    int32_t shard_idx = 0;
+
+    static DfsReplicaData FromDescriptor(
+        const DistributedFSDescriptor& descriptor) noexcept {
+        return DfsReplicaData{
+            descriptor.offset,
+            descriptor.object_size,
+            descriptor.aligned_size,
+            descriptor.AllocationGeneration(),
+            static_cast<int32_t>(descriptor.shard_idx),
+        };
+    }
+
+    [[nodiscard]] DistributedFSDescriptor ToDescriptor() const noexcept {
+        DistributedFSDescriptor desc{
+            offset,
+            object_size,
+            aligned_size,
+            static_cast<int>(shard_idx),
+            {},
+            {},
+        };
+        if (allocation_generation != 0) {
+            desc.allocation_generation = allocation_generation;
+        }
+        return desc;
+    }
 };
+static_assert(sizeof(DfsReplicaData) == 40,
+              "DfsReplicaData must stay 40 bytes");
 
 struct MemoryDescriptor {
     AllocatedBuffer::Descriptor buffer_descriptor;
@@ -466,8 +497,8 @@ class Replica {
                   std::move(client_liveness)) {}
 
     // dfs replica constructor
-    Replica(DistributedFSDescriptor descriptor, ReplicaStatus status)
-        : Replica(next_id_.fetch_add(1), std::move(descriptor), status) {}
+    Replica(const DistributedFSDescriptor& descriptor, ReplicaStatus status)
+        : Replica(next_id_.fetch_add(1), descriptor, status) {}
 
     ~Replica() {
         if (status_ == ReplicaStatus::UNDEFINED) return;
@@ -638,12 +669,12 @@ class Replica {
         return replica.is_dfs_replica();
     }
 
-    [[nodiscard]] const DistributedFSDescriptor& get_dfs_descriptor() const {
-        return DfsData(data_).descriptor;
+    [[nodiscard]] const DfsReplicaData& get_dfs_data() const {
+        return DfsData(data_);
     }
 
-    [[nodiscard]] DistributedFSDescriptor& get_dfs_descriptor() {
-        return DfsData(data_).descriptor;
+    [[nodiscard]] DistributedFSDescriptor get_dfs_descriptor() const {
+        return DfsData(data_).ToDescriptor();
     }
 
     [[nodiscard]] bool has_invalid_mem_handle() const {
@@ -972,7 +1003,7 @@ class Replica {
     // A memory or NoF replica keeps its buffer inline: one pointer, and the
     // case every read goes through. The other kinds are rare and live behind a
     // pointer so they do not size the variant (Disk 40 B, LocalDisk 72 B,
-    // DFS 64 B) for the replicas that never use them.
+    // DFS 40 B) for the replicas that never use them.
     using Data = std::variant<
         MemoryReplicaData, NoFReplicaData, std::unique_ptr<DiskReplicaData>,
         std::unique_ptr<LocalDiskReplicaData>, std::unique_ptr<DfsReplicaData>>;
@@ -1047,11 +1078,11 @@ class Replica {
         MasterMetricManager::instance().inc_allocated_file_size(object_size);
     }
 
-    Replica(ReplicaID id, DistributedFSDescriptor descriptor,
+    Replica(ReplicaID id, const DistributedFSDescriptor& descriptor,
             ReplicaStatus status)
         : id_(id),
           data_(std::make_unique<DfsReplicaData>(
-              DfsReplicaData{std::move(descriptor)})),
+              DfsReplicaData::FromDescriptor(descriptor))),
           status_(status),
           refcnt_(0) {
         if (const char* metric_status = DfsReplicaMetricStatus(status_)) {
@@ -1115,7 +1146,7 @@ inline Replica::Descriptor Replica::get_descriptor() const {
         local_disk_desc.transport_endpoint = disk_data.transport_endpoint;
         desc.descriptor_variant = std::move(local_disk_desc);
     } else if (is_dfs_replica()) {
-        desc.descriptor_variant = DfsData(data_).descriptor;
+        desc.descriptor_variant = DfsData(data_).ToDescriptor();
     }
 
     return desc;
@@ -1190,11 +1221,13 @@ inline std::ostream& operator<<(std::ostream& os, const Replica& replica) {
            << ", transport_endpoint: " << disk_data.transport_endpoint;
     } else if (replica.is_dfs_replica()) {
         const auto& dfs_data = Replica::DfsData(replica.data_);
-        os << "type: DFS, file_path: " << dfs_data.descriptor.file_path
-           << ", offset: " << dfs_data.descriptor.offset
-           << ", object_size: " << dfs_data.descriptor.object_size
-           << ", aligned_size: " << dfs_data.descriptor.aligned_size
-           << ", shard_idx: " << dfs_data.descriptor.shard_idx;
+        os << "type: DFS, offset: " << dfs_data.offset
+           << ", object_size: " << dfs_data.object_size
+           << ", aligned_size: " << dfs_data.aligned_size
+           << ", shard_idx: " << dfs_data.shard_idx;
+        if (dfs_data.allocation_generation != 0) {
+            os << ", allocation_generation: " << dfs_data.allocation_generation;
+        }
     }
 
     os << ", refcnt: " << replica.refcnt_.load() << " }";

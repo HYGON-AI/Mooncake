@@ -1499,9 +1499,8 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
     // marking it keeps the invariant local instead of implicit.
     MarkMetaDirtyLocked(bucket);
 
-    auto descriptor = MakeBucketDescriptor(BucketDataPath(bucket.bucket_id),
-                                          *layout, bucket.bucket_id,
-                                          entry.generation);
+    auto descriptor =
+        MakeBucketDescriptor(*layout, bucket.bucket_id, entry.generation);
     return descriptor;
 }
 
@@ -2292,8 +2291,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
             candidate.shard_idx = static_cast<int>(bucket_id);
             candidate.offset = layout->offset;
             candidate.descriptor =
-                MakeBucketDescriptor(std::string{}, *layout,
-                                     bucket_id, entry.generation);
+                MakeBucketDescriptor(*layout, bucket_id, entry.generation);
             candidates.push_back(std::move(candidate));
         }
 
@@ -2458,11 +2456,10 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
             candidate.key = key;
             candidate.shard_idx = static_cast<int>(victim->bucket_id);
             candidate.offset = layout->offset;
-            // Omit file_path on eviction candidates to avoid per-key heap
-            // allocations; integer layout fields uniquely identify the slot.
-            candidate.descriptor =
-                MakeBucketDescriptor(std::string{}, *layout,
-                                     victim->bucket_id, entry.generation);
+            // Byte-identical to what Allocate handed out, so the master can
+            // match replica metadata field by field.
+            candidate.descriptor = MakeBucketDescriptor(
+                *layout, victim->bucket_id, entry.generation);
             candidates.push_back(std::move(candidate));
         }
 
@@ -3079,8 +3076,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             // from it could address a different allocation of the same key in
             // the same slot.
             recovered_replicas_.push_back(RecoveredReplica{
-                key, MakeBucketDescriptor(BucketDataPath(bucket_id), *layout,
-                                          bucket_id, entry.generation)});
+                key,
+                MakeBucketDescriptor(*layout, bucket_id, entry.generation)});
         }
     }
 

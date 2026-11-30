@@ -446,7 +446,6 @@ TEST_F(DfsImmutableBucketClientTest,
     ASSERT_NE(replacement_dfs, replacement_query->replicas.end());
     const auto& replacement_descriptor = replacement_dfs->get_dfs_descriptor();
     EXPECT_NE(replacement_descriptor.shard_idx, initial_descriptor.shard_idx);
-    EXPECT_NE(replacement_descriptor.file_path, initial_descriptor.file_path);
 }
 
 TEST_F(DfsImmutableBucketClientTest, ExhaustionEvictsWholeBucketAndRetries) {
@@ -988,11 +987,14 @@ TEST_F(DfsBucketEpochClientTest,
     ASSERT_TRUE(new_query);
     const auto new_desc = new_query->replicas[0].get_dfs_descriptor();
     EXPECT_EQ(new_desc.shard_idx, old_desc.shard_idx);
-    EXPECT_EQ(new_desc.file_path, old_desc.file_path);
     EXPECT_NE(new_desc.MasterEpoch(), old_desc.MasterEpoch());
     ExpectDfsValue(key, new_value);
     // Independently verify the linked file, not the writer's cached inode.
-    std::ifstream disk(new_desc.file_path, std::ios::binary);
+    const std::string new_path =
+        root_ + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(new_desc.shard_idx) +
+        ".data";
+    std::ifstream disk(new_path, std::ios::binary);
     disk.seekg(static_cast<std::streamoff>(new_desc.offset));
     std::string on_disk(new_value.size(), '\0');
     disk.read(on_disk.data(), on_disk.size());
@@ -1073,8 +1075,7 @@ TEST_F(DfsBucketClientTest, DfsReadRetryPreservesReplicaFilter) {
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     Replica::Descriptor dfs{};
     dfs.status = ReplicaStatus::COMPLETE;
-    dfs.descriptor_variant =
-        DistributedFSDescriptor{"bucket.data", 0, 4096, 4096, 0};
+    dfs.descriptor_variant = DistributedFSDescriptor{0, 4096, 4096, 0};
     dfs.get_dfs_descriptor().master_epoch = UUID{1, 1};
     const QueryResult original({dfs}, lease, 123);
     dfs.get_dfs_descriptor().master_epoch = UUID{1, 2};
@@ -1105,8 +1106,7 @@ TEST_F(DfsBucketClientTest, DfsReadRetryRejectsChangedObjectView) {
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     Replica::Descriptor dfs{};
     dfs.status = ReplicaStatus::COMPLETE;
-    dfs.descriptor_variant =
-        DistributedFSDescriptor{"bucket.data", 0, 4096, 4096, 0};
+    dfs.descriptor_variant = DistributedFSDescriptor{0, 4096, 4096, 0};
     const QueryResult original({dfs}, lease, 123);
     for (const uint64_t size : {2048, 8192}) {
         auto changed = dfs;
@@ -1278,7 +1278,10 @@ TEST_F(DfsBucketClientTest, BatchReadCrossesLeaseDeadlineAfterValidation) {
         EXPECT_EQ(results[0].error(), ErrorCode::CHECKSUM_MISMATCH);
     }
     const auto& desc = query->replicas[0].get_dfs_descriptor();
-    std::filesystem::resize_file(desc.file_path, 0);
+    const std::string bucket_path =
+        root_ + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(desc.shard_idx) + ".data";
+    std::filesystem::resize_file(bucket_path, 0);
     results = writer_->BatchGet({key}, {expiring}, batch);
     ASSERT_FALSE(results[0]);
     EXPECT_EQ(results[0].error(), ErrorCode::FILE_READ_FAIL);
@@ -2261,7 +2264,7 @@ TEST_F(DfsBucketClientTest, UpsertKeepsSynchronousDfsSemantics) {
     ASSERT_TRUE(updated_query.has_value());
     const auto& updated_descriptor =
         updated_query->replicas[0].get_dfs_descriptor();
-    EXPECT_TRUE(updated_descriptor.file_path != initial_descriptor.file_path ||
+    EXPECT_TRUE(updated_descriptor.shard_idx != initial_descriptor.shard_idx ||
                 updated_descriptor.offset != initial_descriptor.offset);
 }
 
