@@ -264,6 +264,9 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.bucket_delete_concurrency = Environ::ReadOr(
         Variables::MOONCAKE_DFS_BUCKET_DELETE_CONCURRENCY,
         config.bucket_delete_concurrency);
+    config.eviction_concurrency = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_EVICTION_CONCURRENCY,
+        config.eviction_concurrency);
     config.batch_read_threads = Environ::ReadOr(
         Variables::MOONCAKE_DFS_BATCH_READ_THREADS, config.batch_read_threads);
     config.batch_read_merge_enabled = Environ::ReadOr(
@@ -312,6 +315,7 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", ready_bucket_target=" << ready_bucket_target
         << ", bucket_create_concurrency=" << bucket_create_concurrency
         << ", bucket_delete_concurrency=" << bucket_delete_concurrency
+        << ", eviction_concurrency=" << eviction_concurrency
         << ", batch_read_threads=" << batch_read_threads
         << ", batch_read_merge_enabled=" << batch_read_merge_enabled
         << ", direct_read_enabled=" << direct_read_enabled

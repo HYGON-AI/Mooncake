@@ -969,6 +969,23 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         dfs_config.low_utilization_evictions_per_tick;
     dfs_bucket_low_utilization_attempts_per_tick_ =
         dfs_config.low_utilization_eviction_attempts_per_tick;
+    constexpr int kMaxDfsEvictionConcurrency = 64;
+    if (dfs_config.eviction_concurrency < 0) {
+        LOG(WARNING) << "Invalid MOONCAKE_DFS_EVICTION_CONCURRENCY="
+                     << dfs_config.eviction_concurrency
+                     << "; clamping to 1 (inline)";
+        dfs_eviction_concurrency_ = 1;
+    } else if (dfs_config.eviction_concurrency == 0) {
+        dfs_eviction_concurrency_ = 1;
+    } else if (dfs_config.eviction_concurrency > kMaxDfsEvictionConcurrency) {
+        LOG(WARNING) << "MOONCAKE_DFS_EVICTION_CONCURRENCY="
+                     << dfs_config.eviction_concurrency
+                     << " exceeds max " << kMaxDfsEvictionConcurrency
+                     << "; clamping to " << kMaxDfsEvictionConcurrency;
+        dfs_eviction_concurrency_ = kMaxDfsEvictionConcurrency;
+    } else {
+        dfs_eviction_concurrency_ = dfs_config.eviction_concurrency;
+    }
     if (!dfs_config.allocator_type_valid) {
         // An unknown allocator type is a configuration error, not something to
         // paper over by silently defaulting to SHARD.
@@ -1091,6 +1108,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     // registering duplicate object metadata.
     if (bucket_allocator != nullptr) {
         RestoreRecoveredDfsReplicas(dfs_restore_from_bucket_metadata_);
+        dfs_eviction_worker_pool_.Start(
+            static_cast<size_t>(dfs_eviction_concurrency_));
     }
     enable_dfs_.store(true, std::memory_order_release);
     dfs_retry_needed_.store(false, std::memory_order_release);
@@ -1140,6 +1159,7 @@ MasterService::~MasterService() {
         eviction_thread_.join();
     }
     if (dfs_eviction_thread_.joinable()) dfs_eviction_thread_.join();
+    dfs_eviction_worker_pool_.Stop();
     if (client_monitor_thread_.joinable()) {
         client_monitor_thread_.join();
     }
@@ -8223,6 +8243,19 @@ bool MasterService::RunBucketDfsEvictionInternal(
             ? low_utilization_attempt_limit
             : dfs_bucket_low_utilization_attempts_per_tick_;
 
+    constexpr size_t kMinParallelDfsEvictionCandidates = 256;
+    struct alignas(64) DfsEvictionWorkerResult {
+        std::vector<std::shared_ptr<Lease>> leases;
+        std::chrono::system_clock::time_point keep_until{};
+        int64_t evicted_replicas = 0;
+        int64_t evicted_bytes = 0;
+        bool rejected = false;
+        std::string rejected_key;
+    };
+    const size_t pool_workers = dfs_eviction_worker_pool_.WorkerCount();
+    std::vector<std::vector<uint32_t>> shard_indices(pool_workers);
+    std::vector<DfsEvictionWorkerResult> worker_results(pool_workers);
+
     while (true) {
         if (low_utilization_eviction && max_low_utilization_attempts >= 0 &&
             low_utilization_attempts >= max_low_utilization_attempts) {
@@ -8292,31 +8325,158 @@ bool MasterService::RunBucketDfsEvictionInternal(
         std::chrono::system_clock::time_point keep_until{};
         std::vector<std::shared_ptr<Lease>> validated_leases;
         size_t lease_waiting_keys = 0;
+        auto validate_candidate =
+            [&](metadata::Namespace& target_ns,
+                const DfsAllocatorInterface::EvictionCandidate& candidate,
+                std::chrono::system_clock::time_point& now,
+                std::vector<std::shared_ptr<Lease>>& leases) -> bool {
+            auto guard = target_ns.objects.Read(candidate.key);
+            if (!guard) return true;
+            const auto& metadata = guard->metadata();
+            if (!metadata.HasReplica([&](const Replica& replica) {
+                    return matches_candidate(replica, candidate);
+                })) {
+                return true;
+            }
+            if (!acceptable(metadata, guard->state(), candidate, now)) {
+                return false;
+            }
+            // Retain the old publication's lease if a force-remove or
+            // same-key replacement wins before metadata removal.
+            SpinLocker lease_lock(&metadata.lock);
+            leases.push_back(metadata.lease_);
+            return true;
+        };
+        auto erase_candidate =
+            [&](metadata::Namespace& target_ns,
+                const DfsAllocatorInterface::EvictionCandidate& candidate,
+                std::chrono::system_clock::time_point& out_keep_until,
+                int64_t& out_evicted_replicas, int64_t& out_evicted_bytes) {
+                auto guard = target_ns.objects.Write(candidate.key);
+                if (!guard || !guard->has_object()) return;
+                auto& metadata = guard->metadata();
+                // A read since validation can extend the shared object lease.
+                const auto deadline = metadata.EvictionDeadline();
+                const size_t erased =
+                    metadata.EraseReplicas([&](const Replica& replica) {
+                        return matches_candidate(replica, candidate);
+                    });
+                if (erased == 0) return;
+                out_keep_until = std::max(out_keep_until, deadline);
+                if (!invalidating_missing_bucket) {
+                    out_evicted_replicas += static_cast<int64_t>(erased);
+                    out_evicted_bytes += static_cast<int64_t>(
+                        metadata.GetPart(0).length() * erased);
+                }
+                PublishKvRemovedAfterEvict(candidate.key, erased, "disk",
+                                           metadata, tenant_id);
+                if (!metadata.IsValid()) {
+                    EraseMetadata(target_ns, *guard, EraseMode::kFull);
+                }
+            };
         {
             // Coordinate allocator replacement without blocking unrelated keys.
             std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
             accepted = allocator == bucket_allocator_.get() &&
                        !dfs_root_recovery_in_progress_.load(std::memory_order_acquire);
             auto* ns = namespaces_.Lookup(tenant_id);
+            const bool use_parallel =
+                pool_workers > 1 &&
+                candidates.size() >= kMinParallelDfsEvictionCandidates;
+            bool used_parallel_sharding = false;
             if (accepted && ns != nullptr) {
                 auto validate_now = std::chrono::system_clock::now();
-                validated_leases.reserve(candidates.size());
-                for (const auto& candidate : candidates) {
-                    auto guard = ns->objects.Read(candidate.key);
-                    if (!guard) continue;
-                    const auto& metadata = guard->metadata();
-                    if (!metadata.HasReplica([&](const Replica& replica) {
-                            return matches_candidate(replica, candidate);
-                        })) continue;
-                    if (!acceptable(metadata, guard->state(), candidate, validate_now)) {
-                        accepted = false;
-                        log_low_utilization_rejection(evicted_bucket_id, "validate", candidate.key, "protected_replica");
-                        break;
+                if (use_parallel) {
+                    for (size_t w = 0; w < pool_workers; ++w) {
+                        shard_indices[w].clear();
+                        auto& res = worker_results[w];
+                        res.leases.clear();
+                        res.keep_until = {};
+                        res.evicted_replicas = 0;
+                        res.evicted_bytes = 0;
+                        res.rejected = false;
+                        res.rejected_key.clear();
                     }
-                    // Retain the old publication's lease if a force-remove or
-                    // same-key replacement wins before metadata removal.
-                    SpinLocker lease_lock(&metadata.lock);
-                    validated_leases.push_back(metadata.lease_);
+                    for (size_t i = 0; i < candidates.size(); ++i) {
+                        const size_t shard =
+                            route::ObjectRoute::StripeIndex(
+                                candidates[i].key) %
+                            pool_workers;
+                        shard_indices[shard].push_back(
+                            static_cast<uint32_t>(i));
+                    }
+                    std::atomic<bool> parallel_accepted{true};
+                    if (dfs_eviction_worker_pool_.Run(pool_workers, [&](size_t wid) {
+                            try {
+                                const auto& indices = shard_indices[wid];
+                                if (indices.empty() ||
+                                    !parallel_accepted.load(
+                                        std::memory_order_relaxed)) {
+                                    return;
+                                }
+                                auto& res = worker_results[wid];
+                                res.leases.reserve(indices.size());
+                                auto worker_now = validate_now;
+                                size_t processed = 0;
+                                for (const uint32_t idx : indices) {
+                                    if ((processed & 15) == 0 &&
+                                        !parallel_accepted.load(
+                                            std::memory_order_relaxed)) {
+                                        return;
+                                    }
+                                    ++processed;
+                                    const auto& candidate = candidates[idx];
+                                    if (!validate_candidate(*ns, candidate,
+                                                            worker_now,
+                                                            res.leases)) {
+                                        res.rejected = true;
+                                        res.rejected_key = candidate.key;
+                                        parallel_accepted.store(
+                                            false, std::memory_order_relaxed);
+                                        return;
+                                    }
+                                }
+                            } catch (const std::exception& e) {
+                                parallel_accepted.store(
+                                    false, std::memory_order_relaxed);
+                                LOG(ERROR)
+                                    << "DFS eviction validation worker " << wid
+                                    << " failed: " << e.what();
+                            } catch (...) {
+                                parallel_accepted.store(
+                                    false, std::memory_order_relaxed);
+                                LOG(ERROR)
+                                    << "DFS eviction validation worker " << wid
+                                    << " failed with unknown exception";
+                            }
+                        })) {
+                        used_parallel_sharding = true;
+                        accepted = parallel_accepted.load(
+                            std::memory_order_acquire);
+                        if (!accepted) {
+                            for (const auto& res : worker_results) {
+                                if (res.rejected) {
+                                    log_low_utilization_rejection(
+                                        evicted_bucket_id, "validate",
+                                        res.rejected_key, "protected_replica");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!used_parallel_sharding) {
+                    validated_leases.reserve(candidates.size());
+                    for (const auto& candidate : candidates) {
+                        if (!validate_candidate(*ns, candidate, validate_now,
+                                                validated_leases)) {
+                            accepted = false;
+                            log_low_utilization_rejection(
+                                evicted_bucket_id, "validate", candidate.key,
+                                "protected_replica");
+                            break;
+                        }
+                    }
                 }
             }
             if (accepted && dfs_bucket_after_validation_hook_) dfs_bucket_after_validation_hook_();
@@ -8333,25 +8493,29 @@ bool MasterService::RunBucketDfsEvictionInternal(
                 if (ns != nullptr) {
                     int64_t evicted_replicas = 0;
                     int64_t evicted_bytes = 0;
-                    for (const auto& candidate : candidates) {
-                        auto guard = ns->objects.Write(candidate.key);
-                        if (!guard || !guard->has_object()) continue;
-                        auto& metadata = guard->metadata();
-                        // A read since validation can extend the shared object
-                        // lease.
-                        const auto deadline = metadata.EvictionDeadline();
-                        const size_t erased = metadata.EraseReplicas([&](const Replica& replica) {
-                            return matches_candidate(replica, candidate);
-                        });
-                        if (erased == 0) continue;
-                        keep_until = std::max(keep_until, deadline);
-                        if (!invalidating_missing_bucket) {
-                            evicted_replicas += static_cast<int64_t>(erased);
-                            evicted_bytes += static_cast<int64_t>(metadata.GetPart(0).length() * erased);
+                    bool erased_in_parallel = false;
+                    if (used_parallel_sharding) {
+                        erased_in_parallel = dfs_eviction_worker_pool_.Run(
+                            pool_workers, [&](size_t wid) {
+                                auto& res = worker_results[wid];
+                                for (const uint32_t idx : shard_indices[wid]) {
+                                    erase_candidate(
+                                        *ns, candidates[idx], res.keep_until,
+                                        res.evicted_replicas,
+                                        res.evicted_bytes);
+                                }
+                            });
+                    }
+                    if (erased_in_parallel) {
+                        for (const auto& res : worker_results) {
+                            keep_until = std::max(keep_until, res.keep_until);
+                            evicted_replicas += res.evicted_replicas;
+                            evicted_bytes += res.evicted_bytes;
                         }
-                        PublishKvRemovedAfterEvict(candidate.key, erased, "disk", metadata, tenant_id);
-                        if (!metadata.IsValid()) {
-                            EraseMetadata(*ns, *guard, EraseMode::kFull);
+                    } else {
+                        for (const auto& candidate : candidates) {
+                            erase_candidate(*ns, candidate, keep_until,
+                                            evicted_replicas, evicted_bytes);
                         }
                     }
                     if (!invalidating_missing_bucket && evicted_replicas > 0) {
@@ -8360,13 +8524,23 @@ bool MasterService::RunBucketDfsEvictionInternal(
                     }
                 }
                 const auto lease_check_time = std::chrono::system_clock::now();
-                for (const auto& lease : validated_leases) {
-                    const auto deadline = lease->ExpiresAt();
-                    keep_until = std::max(keep_until, deadline);
-                    if (!invalidating_missing_bucket &&
-                        deadline > lease_check_time) {
-                        ++lease_waiting_keys;
+                auto accumulate_leases =
+                    [&](const std::vector<std::shared_ptr<Lease>>& leases) {
+                        for (const auto& lease : leases) {
+                            const auto deadline = lease->ExpiresAt();
+                            keep_until = std::max(keep_until, deadline);
+                            if (!invalidating_missing_bucket &&
+                                deadline > lease_check_time) {
+                                ++lease_waiting_keys;
+                            }
+                        }
+                    };
+                if (used_parallel_sharding) {
+                    for (const auto& res : worker_results) {
+                        accumulate_leases(res.leases);
                     }
+                } else {
+                    accumulate_leases(validated_leases);
                 }
             }
         }
