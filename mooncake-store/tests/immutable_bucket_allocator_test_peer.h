@@ -5,6 +5,19 @@
 namespace mooncake::test {
 class ImmutableBucketAllocatorTestPeer {
    public:
+    static auto PoolWaitState(ImmutableBucketAllocator& allocator) {
+        std::lock_guard<std::mutex> lock(allocator.mutex_);
+        return std::pair{allocator.waiting_allocators_,
+                         allocator.bucket_creations_in_flight_};
+    }
+
+    static bool WaitForReadyBucket(ImmutableBucketAllocator& allocator) {
+        std::unique_lock<std::mutex> lock(allocator.mutex_);
+        return allocator.bucket_pool_cv_.wait_for(
+            lock, std::chrono::seconds(2),
+            [&] { return !allocator.ready_bucket_ids_.empty(); });
+    }
+
     static auto& DeletionMutex(ImmutableBucketAllocator& allocator) {
         return allocator.metadata_io_root_mutex_;
     }

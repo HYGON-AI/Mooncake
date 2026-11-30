@@ -229,6 +229,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         static_cast<size_t>(config.bucket_create_concurrency);
     bucket_delete_concurrency_ =
         static_cast<size_t>(config.bucket_delete_concurrency);
+    bucket_allocation_timeout_ =
+        std::chrono::milliseconds(config.bucket_allocation_timeout_ms);
     eviction_enabled_ = config.eviction_enabled;
     eviction_high_watermark_ = config.eviction_high_watermark;
     eviction_low_watermark_ = config.eviction_low_watermark;
@@ -952,6 +954,9 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
 
             lock.unlock();
             const auto create_started = std::chrono::steady_clock::now();
+            if (before_bucket_preallocate_hook_for_testing_) {
+                before_bucket_preallocate_hook_for_testing_();
+            }
             auto preallocated = fs_adapter_->PreallocateFile(
                 BucketDataPath(reserved_bucket_id), bucket_capacity_);
             const auto create_latency_us =
@@ -1151,6 +1156,7 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
 tl::expected<ImmutableBucketAllocator::BucketPtr, ErrorCode>
 ImmutableBucketAllocator::EnsureActiveBucket(
     std::unique_lock<std::mutex>& lock, uint64_t required,
+    std::chrono::steady_clock::time_point deadline,
     uint64_t allocation_alignment) {
     if (required > bucket_capacity_) {
         // Refuse rather than spill across buckets: the caller asked for one
@@ -1163,6 +1169,18 @@ ImmutableBucketAllocator::EnsureActiveBucket(
 
     std::optional<std::chrono::steady_clock::time_point> rollover_started;
     bool pool_exhaustion_recorded = false;
+    const auto timed_out = [&]() {
+        static DfsLogLimiter timeout_log_limiter;
+        if (auto suppressed = timeout_log_limiter.ShouldLog()) {
+            LOG(WARNING) << "DFS bucket allocation wait timed out, timeout_ms="
+                         << bucket_allocation_timeout_.count()
+                         << ", ready_count=" << ready_bucket_ids_.size()
+                         << ", in_flight=" << bucket_creations_in_flight_
+                         << ", waiting_allocators=" << waiting_allocators_
+                         << ", suppressed=" << *suppressed;
+        }
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    };
     const auto observe_rollover = [&rollover_started] {
         if (!rollover_started) return;
         const auto latency_us =
@@ -1189,10 +1207,15 @@ ImmutableBucketAllocator::EnsureActiveBucket(
 
         if (ready_bucket_target_ == 0) {
             if (synchronous_creation_in_flight_) {
-                bucket_pool_cv_.wait(lock, [this] {
-                    return stop_bucket_workers_ ||
-                           !synchronous_creation_in_flight_;
-                });
+                const bool ready =
+                    bucket_pool_cv_.wait_until(lock, deadline, [this] {
+                        return stop_bucket_workers_ ||
+                               !synchronous_creation_in_flight_;
+                    });
+                if (!ready) {
+                    observe_rollover();
+                    return timed_out();
+                }
                 continue;
             }
             auto created = CreateBucketUnlocked(lock);
@@ -1247,17 +1270,18 @@ ImmutableBucketAllocator::EnsureActiveBucket(
         RequestRefillLocked();
         ++waiting_allocators_;
         const auto wait_started = std::chrono::steady_clock::now();
-        bucket_pool_cv_.wait(lock, [this, required, allocation_alignment,
-                                      failure_sequence] {
-            return stop_bucket_workers_ ||
-                   ActiveBucketHasSpaceLocked(required, nullptr,
-                                               allocation_alignment) ||
-                   !ready_bucket_ids_.empty() ||
-                   (bucket_creation_failure_sequence_ != failure_sequence &&
-                    bucket_creations_in_flight_ == 0) ||
-                   (!CanReserveBucketCreationLocked() &&
-                    bucket_creations_in_flight_ == 0);
-        });
+        const bool ready = bucket_pool_cv_.wait_until(
+            lock, deadline,
+            [this, required, allocation_alignment, failure_sequence] {
+                return stop_bucket_workers_ ||
+                       ActiveBucketHasSpaceLocked(required, nullptr,
+                                                  allocation_alignment) ||
+                       !ready_bucket_ids_.empty() ||
+                       (bucket_creation_failure_sequence_ != failure_sequence &&
+                        bucket_creations_in_flight_ == 0) ||
+                       (!CanReserveBucketCreationLocked() &&
+                        bucket_creations_in_flight_ == 0);
+            });
         --waiting_allocators_;
         const auto wait_latency_us =
             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1266,6 +1290,10 @@ ImmutableBucketAllocator::EnsureActiveBucket(
         MasterMetricManager::instance().observe_dfs_bucket_pool_wait_latency_us(
             wait_latency_us);
 
+        if (!ready) {
+            observe_rollover();
+            return timed_out();
+        }
         if (stop_bucket_workers_) {
             observe_rollover();
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -1528,6 +1556,9 @@ ImmutableBucketAllocator::Allocate(const std::string& key, uint64_t size) {
 
 std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
     const std::vector<BatchAllocateRequest>& requests) {
+    // Never restart the wait budget on wakeup, a new key, or bucket rollover.
+    const auto deadline =
+        std::chrono::steady_clock::now() + bucket_allocation_timeout_;
     std::vector<BatchAllocateResult> results;
     results.reserve(requests.size());
     for (const auto& request : requests) {
@@ -1635,7 +1666,7 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
             break;
         }
         auto bucket_result =
-            EnsureActiveBucket(lock, object_layout->aligned_size);
+            EnsureActiveBucket(lock, object_layout->aligned_size, deadline);
         if (!bucket_result) {
             // Global failure: no active bucket can be created or found, so
             // remaining keys will fail the same way. Mark them and stop.
@@ -1670,8 +1701,9 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
                 // the batch boundary. It publishes the replacement before
                 // sealing the old active bucket, so a failed creation leaves
                 // the old bucket available for smaller allocations.
-                bucket_result = EnsureActiveBucket(
-                    lock, object_layout->aligned_size, bucket_batch_alignment_);
+                bucket_result =
+                    EnsureActiveBucket(lock, object_layout->aligned_size,
+                                       deadline, bucket_batch_alignment_);
                 if (!bucket_result) {
                     results[index].success = false;
                     results[index].descriptor = DistributedFSDescriptor{};
