@@ -21,6 +21,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "common/transparent_string_hash.h"
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/fs_adapter.h"
 #include "storage/distributed/dfs_allocator_interface.h"
@@ -484,6 +485,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         bool mtime_dirty = false;
         // Tombstoned entries, kept for eviction bookkeeping.
         uint64_t tombstones = 0;
+        // Must remain a node-based std::unordered_map so rehashes never move
+        // std::string keys (including <=15B SSO strings) referenced by
+        // key_index_.
         std::unordered_map<std::string, BucketEntry> entries;
     };
 
@@ -645,7 +649,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::thread legacy_cleanup_worker_;
     std::function<void()> before_bucket_preallocate_hook_for_testing_;
     std::unordered_map<int64_t, BucketPtr> buckets_;
-    std::unordered_map<std::string, int64_t> key_index_;
+    // Non-owning views into BucketState::entries keys; must stay declared
+    // after buckets_ so key_index_ is destroyed before the owning nodes.
+    std::unordered_map<std::string_view, int64_t, TransparentStringHash,
+                       std::equal_to<>>
+        key_index_;
     int64_t next_bucket_id_ = 0;
     int64_t active_bucket_id_ = -1;
     uint64_t next_generation_ = 1;

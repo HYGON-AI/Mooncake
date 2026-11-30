@@ -3465,4 +3465,155 @@ TEST(ImmutableBucketAllocatorTest,
     EXPECT_EQ(alloc.GetBucketCount(), 1u);
 }
 
+TEST(ImmutableBucketAllocatorTest,
+     KeyIndexStringViewSurvivesRehashAcrossShortAndLongKeys) {
+    TempDir tmp("bucket_key_index_rehash");
+    auto config = MakeEvictionConfig(tmp.path(), 2000 * kAlignment, 4);
+    config.eviction_high_watermark = 0.2;
+    config.eviction_low_watermark = 0.1;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+
+    constexpr int kCount = 1500;
+    std::vector<std::pair<std::string, DistributedFSDescriptor>> live;
+    live.reserve(kCount);
+    for (int i = 0; i < kCount; ++i) {
+        // Half SSO <= 15B, half heap-allocated > 15B; temporaries must not be
+        // referenced by key_index_.
+        std::string key = (i % 2 == 0)
+                              ? ("s" + std::to_string(i))
+                              : ("long_heap_key_prefix_" + std::to_string(i));
+        auto desc = alloc.Allocate(key, 64);
+        ASSERT_TRUE(desc.has_value()) << i;
+        ASSERT_TRUE(alloc.MarkCommitted(key, *desc));
+        live.emplace_back(std::move(key), *desc);
+    }
+
+    for (const auto& [key, desc] : live) {
+        EXPECT_EQ(alloc.GetBucketIdForKey(key), desc.shard_idx);
+    }
+
+    // Free 90% to exercise Free() + ShrinkBucketsIfSparse(key_index_).
+    for (int i = 0; i < 1350; ++i) {
+        alloc.Free(live[i].first, live[i].second);
+        EXPECT_FALSE(alloc.GetBucketIdForKey(live[i].first).has_value());
+    }
+    for (int i = 1350; i < kCount; ++i) {
+        EXPECT_EQ(alloc.GetBucketIdForKey(live[i].first),
+                  live[i].second.shard_idx);
+    }
+
+    // Roll over to bucket 1, then evict bucket 0 completely.
+    auto active_desc = alloc.Allocate("active_survivor_long_key_123",
+                                      2000 * kAlignment);
+    ASSERT_TRUE(active_desc.has_value());
+    ASSERT_TRUE(alloc.MarkCommitted("active_survivor_long_key_123",
+                                    *active_desc));
+
+    auto pending = alloc.PrepareEviction();
+    ASSERT_FALSE(pending.Empty());
+    ASSERT_EQ(pending.bucket_id(), 0);
+    auto logical = alloc.CommitEvictionLogical(std::move(pending));
+    ASSERT_TRUE(logical.has_value());
+    ASSERT_TRUE(alloc.DeleteEvictedBucket(std::move(*logical)).has_value());
+
+    for (int i = 1350; i < kCount; ++i) {
+        EXPECT_FALSE(alloc.GetBucketIdForKey(live[i].first).has_value());
+    }
+    EXPECT_EQ(alloc.GetBucketIdForKey("active_survivor_long_key_123"),
+              active_desc->shard_idx);
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     BatchAllocateRollbackUnreservesIndexBeforeErasingEntry) {
+    TempDir tmp("bucket_key_index_rollback");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), 256 * kAlignment, 4)));
+
+    // Pre-populate both SSO and heap-allocated keys.
+    for (int i = 0; i < 8; ++i) {
+        const std::string k =
+            (i % 2 == 0) ? ("k" + std::to_string(i))
+                         : ("pre_existing_long_key_" + std::to_string(i));
+        auto d = alloc.Allocate(k, 64);
+        ASSERT_TRUE(d.has_value());
+        ASSERT_TRUE(alloc.MarkCommitted(k, *d));
+    }
+
+    std::vector<BatchAllocateRequest> requests;
+    std::vector<std::string> rollback_keys;
+    for (int i = 0; i < 64; ++i) {
+        std::string k = (i % 2 == 0)
+                            ? ("rb" + std::to_string(i))
+                            : ("rollback_long_heap_key_" + std::to_string(i));
+        rollback_keys.push_back(k);
+        requests.push_back({std::move(k), 64});
+    }
+    // Invalid size=0 triggers reverse rollback via UnreserveInBucketLocked.
+    requests.push_back({"rb_trigger_fail", 0});
+
+    auto results = alloc.BatchAllocate(requests);
+    ASSERT_EQ(results.size(), requests.size());
+    for (const auto& r : results) {
+        EXPECT_FALSE(r.success);
+    }
+    requests.clear();  // Destroy request strings before probing key_index_.
+
+    for (const auto& k : rollback_keys) {
+        EXPECT_FALSE(alloc.GetBucketIdForKey(k).has_value());
+    }
+    for (int i = 0; i < 8; ++i) {
+        const std::string k =
+            (i % 2 == 0) ? ("k" + std::to_string(i))
+                         : ("pre_existing_long_key_" + std::to_string(i));
+        EXPECT_TRUE(alloc.GetBucketIdForKey(k).has_value());
+    }
+    for (const auto& k : rollback_keys) {
+        auto d = alloc.Allocate(k, 64);
+        ASSERT_TRUE(d.has_value()) << k;
+        EXPECT_TRUE(alloc.MarkCommitted(k, *d));
+    }
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     KeyIndexLifecycleAcrossRecoveryAndRetirement) {
+    TempDir tmp("bucket_key_index_recover_retire");
+    auto config = MakeBucketConfig(tmp.path(), 8 * kAlignment, 8);
+    config.bucket_recovery_enabled = true;
+
+    const std::string short_key = "rec_s";
+    const std::string long_key = "recovered_long_heap_key_identifier";
+    {
+        ImmutableBucketAllocator alloc;
+        ASSERT_TRUE(alloc.Init(config));
+        auto s = alloc.Allocate(short_key, 64);
+        auto l = alloc.Allocate(long_key, 64);
+        ASSERT_TRUE(s.has_value() && l.has_value());
+        ASSERT_TRUE(alloc.MarkCommitted(short_key, *s));
+        ASSERT_TRUE(alloc.MarkCommitted(long_key, *l));
+        ASSERT_TRUE(
+            RollOverActiveBucket(alloc, "seal_filler_long_key", 8 * kAlignment)
+                .has_value());
+    }
+
+    ImmutableBucketAllocator recovered;
+    ASSERT_TRUE(recovered.Init(config));
+    EXPECT_EQ(recovered.GetBucketIdForKey(short_key), 0);
+    EXPECT_EQ(recovered.GetBucketIdForKey(long_key), 0);
+
+    auto replicas = recovered.TakeRecoveredReplicas();
+    ASSERT_EQ(replicas.size(), 2u);
+    for (const auto& r : replicas) {
+        if (r.key == short_key) {
+            recovered.Free(r.key, r.descriptor);
+        }
+    }
+    EXPECT_FALSE(recovered.GetBucketIdForKey(short_key).has_value());
+    EXPECT_EQ(recovered.GetBucketIdForKey(long_key), 0);
+
+    auto replacement = recovered.RetireAndCreateReplacementAllocator();
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_FALSE(recovered.GetBucketIdForKey(long_key).has_value());
+}
+
 }  // namespace mooncake::test
