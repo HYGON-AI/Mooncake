@@ -2266,6 +2266,7 @@ class MasterService {
     double dfs_bucket_low_utilization_threshold_{0.05};
     int dfs_bucket_low_utilization_evictions_per_tick_{1};
     int dfs_bucket_low_utilization_attempts_per_tick_{8};
+    int dfs_eviction_concurrency_{8};
     // Chosen by configuration at startup: ShardAllocator (SHARD, the
     // default) or ImmutableBucketAllocator (BUCKET). The master only ever talks
     // to it through DfsAllocatorInterface.
@@ -2671,6 +2672,106 @@ class MasterService {
     std::vector<Replica::Descriptor> BuildRemainingReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& should_remove) const;
+
+    // Persistent worker pool for parallel per-key DFS bucket eviction
+    // validation and metadata erasure, sharded by ObjectRoute::StripeIndex.
+    class DfsEvictionWorkerPool {
+       public:
+        ~DfsEvictionWorkerPool() { Stop(); }
+
+        void Start(size_t worker_count) {
+            if (worker_count <= 1) return;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_ || !workers_.empty()) return;
+            worker_count_.store(worker_count, std::memory_order_release);
+            workers_.reserve(worker_count);
+            for (size_t i = 0; i < worker_count; ++i) {
+                workers_.emplace_back(&DfsEvictionWorkerPool::WorkerLoop, this,
+                                      i);
+            }
+        }
+
+        void Stop() {
+            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+            std::vector<std::thread> to_join;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stop_ = true;
+                worker_count_.store(0, std::memory_order_release);
+                to_join.swap(workers_);
+            }
+            work_cv_.notify_all();
+            for (auto& worker : to_join) {
+                if (worker.joinable()) worker.join();
+            }
+        }
+
+        size_t WorkerCount() const noexcept {
+            return worker_count_.load(std::memory_order_acquire);
+        }
+
+        template <typename Fn>
+        bool Run(Fn&& fn) {
+            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (stop_ || workers_.empty()) return false;
+            task_fn_ = [](void* ctx, size_t wid) {
+                (*static_cast<std::remove_reference_t<Fn>*>(ctx))(wid);
+            };
+            task_ctx_ = std::addressof(fn);
+            remaining_workers_.store(workers_.size(),
+                                     std::memory_order_release);
+            ++task_epoch_;
+            work_cv_.notify_all();
+            done_cv_.wait(lock, [this] {
+                return remaining_workers_.load(std::memory_order_acquire) == 0;
+            });
+            task_fn_ = nullptr;
+            task_ctx_ = nullptr;
+            return true;
+        }
+
+       private:
+        void WorkerLoop(size_t worker_id) {
+            uint64_t seen_epoch = 0;
+            while (true) {
+                void (*fn)(void*, size_t) = nullptr;
+                void* ctx = nullptr;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    work_cv_.wait(lock, [this, seen_epoch] {
+                        return stop_ || task_epoch_ != seen_epoch;
+                    });
+                    if (stop_) break;
+                    seen_epoch = task_epoch_;
+                    fn = task_fn_;
+                    ctx = task_ctx_;
+                }
+                if (fn != nullptr) {
+                    fn(ctx, worker_id);
+                }
+                if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) ==
+                    1) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    done_cv_.notify_one();
+                }
+            }
+        }
+
+        std::mutex dispatch_mutex_;
+        std::mutex mutex_;
+        std::condition_variable work_cv_;
+        std::condition_variable done_cv_;
+        std::vector<std::thread> workers_;
+        std::atomic<size_t> worker_count_{0};
+        bool stop_{false};
+        uint64_t task_epoch_{0};
+        std::atomic<size_t> remaining_workers_{0};
+        void (*task_fn_)(void*, size_t){nullptr};
+        void* task_ctx_{nullptr};
+    };
+
+    DfsEvictionWorkerPool dfs_eviction_worker_pool_;
 };
 
 }  // namespace mooncake

@@ -1085,6 +1085,7 @@ is required.
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | Master | `0.7` | Usage ratio targeted by an eviction cycle. |
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
+| `MOONCAKE_DFS_EVICTION_CONCURRENCY` | Master | `8` | Number of worker threads for parallel per-key validation and metadata erasure during DFS bucket eviction (set to `1` to run inline on the eviction thread). |
 
 #### Growing DFS capacity online
 
