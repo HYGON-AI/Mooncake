@@ -2748,7 +2748,12 @@ class MasterService {
 
         template <typename Fn>
         bool Run(size_t expected_workers, Fn&& fn) {
-            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+            // Non-blocking try_lock: forced eviction during allocation failure
+            // falls back to inline execution rather than queueing behind a
+            // background eviction pass.
+            std::unique_lock<std::mutex> dispatch_lock(dispatch_mutex_,
+                                                       std::try_to_lock);
+            if (!dispatch_lock.owns_lock()) return false;
             std::unique_lock<std::mutex> lock(mutex_);
             if (stop_ || workers_.empty() ||
                 workers_.size() != expected_workers) {
@@ -2788,7 +2793,15 @@ class MasterService {
                     ctx = task_ctx_;
                 }
                 if (fn != nullptr) {
-                    fn(ctx, worker_id);
+                    try {
+                        fn(ctx, worker_id);
+                    } catch (const std::exception& e) {
+                        LOG(ERROR) << "DFS eviction worker " << worker_id
+                                   << " caught exception: " << e.what();
+                    } catch (...) {
+                        LOG(ERROR) << "DFS eviction worker " << worker_id
+                                   << " caught unknown exception";
+                    }
                 }
                 if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) ==
                     1) {
