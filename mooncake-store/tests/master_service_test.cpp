@@ -9040,66 +9040,77 @@ TEST_F(MasterServiceTest,
 TEST_F(MasterServiceTest, DfsBucketEvictionInlineFallbackAndValidation) {
     const auto root = MakeDfsTestRoot("par_evict_inline_fallback");
     ScopedBucketDfsEnv env(root, "1310720", "2", "0", "0.5", "0.2");
-    {
-        ScopedEnvVar invalid_zero("MOONCAKE_DFS_EVICTION_CONCURRENCY", "0");
-        EXPECT_FALSE(DistributedStorageConfig::FromEnvironment()
-                         .ValidateForBucketAllocator());
+    for (const char* shared_env : {"0", "-1", "65"}) {
+        ScopedEnvVar env_concurrency("MOONCAKE_DFS_EVICTION_CONCURRENCY",
+                                     shared_env);
+        EXPECT_TRUE(DistributedStorageConfig::FromEnvironment().Validate());
+        EXPECT_TRUE(
+            DistributedStorageConfig::FromEnvironment().ValidateForAllocator());
     }
-    {
-        ScopedEnvVar invalid_high("MOONCAKE_DFS_EVICTION_CONCURRENCY", "65");
-        EXPECT_FALSE(DistributedStorageConfig::FromEnvironment()
-                         .ValidateForBucketAllocator());
-    }
-    ScopedEnvVar eviction_concurrency("MOONCAKE_DFS_EVICTION_CONCURRENCY", "1");
-    ScopedEnvVar ready_buckets("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
-    {
-        MasterService service;
-        MasterServiceTestPeer::StopEviction(service);
-        EXPECT_EQ(MasterServiceTestPeer::DfsEvictionWorkerCount(service), 0u);
-        const auto context = PrepareSimpleSegment(service);
-        ReplicateConfig config;
-        config.replica_num = 1;
-        config.dfs_replica_num = 1;
+    for (const char* inline_env : {"0", "1"}) {
+        SCOPED_TRACE(inline_env);
+        ScopedEnvVar eviction_concurrency("MOONCAKE_DFS_EVICTION_CONCURRENCY",
+                                          inline_env);
+        ScopedEnvVar ready_buckets("MOONCAKE_DFS_READY_BUCKET_COUNT", "0");
+        {
+            MasterService service;
+            MasterServiceTestPeer::StopEviction(service);
+            EXPECT_EQ(MasterServiceTestPeer::DfsEvictionWorkerCount(service),
+                      0u);
+            const auto context = PrepareSimpleSegment(service);
+            ReplicateConfig config;
+            config.replica_num = 1;
+            config.dfs_replica_num = 1;
 
-        constexpr int kBucket0Keys = 320;
-        for (int i = 0; i < kBucket0Keys; ++i) {
-            const auto key = "inline_evict_" + std::to_string(i);
+            constexpr int kBucket0Keys = 320;
+            for (int i = 0; i < kBucket0Keys; ++i) {
+                const auto key =
+                    std::string("inline_evict_") + inline_env + "_" +
+                    std::to_string(i);
+                ASSERT_TRUE(service
+                                .PutStart(context.client_id, key,
+                                          TenantId::Default(), 100, config)
+                                .has_value());
+                ASSERT_TRUE(service
+                                .PutEnd(context.client_id, key,
+                                        TenantId::Default(), ReplicaType::ALL)
+                                .has_value());
+            }
+            const auto active_key =
+                std::string("inline_evict_active_") + inline_env;
             ASSERT_TRUE(service
-                            .PutStart(context.client_id, key,
+                            .PutStart(context.client_id, active_key,
                                       TenantId::Default(), 100, config)
                             .has_value());
             ASSERT_TRUE(service
-                            .PutEnd(context.client_id, key, TenantId::Default(),
-                                    ReplicaType::ALL)
+                            .PutEnd(context.client_id, active_key,
+                                    TenantId::Default(), ReplicaType::ALL)
                             .has_value());
-        }
-        ASSERT_TRUE(service
-                        .PutStart(context.client_id, "inline_evict_active",
-                                  TenantId::Default(), 100, config)
-                        .has_value());
-        ASSERT_TRUE(service
-                        .PutEnd(context.client_id, "inline_evict_active",
-                                TenantId::Default(), ReplicaType::ALL)
-                        .has_value());
-        service.RunBatchEvictForTesting(1.0, 1.0);
+            service.RunBatchEvictForTesting(1.0, 1.0);
 
-        const auto runs_before =
-            MasterServiceTestPeer::DfsEvictionParallelRunCount(service);
-        EXPECT_TRUE(
-            MasterServiceTestPeer::RunBucketDfsEviction(service, false));
-        EXPECT_EQ(MasterServiceTestPeer::DfsEvictionParallelRunCount(service),
-                  runs_before);
-        ImmutableBucketAllocatorTestPeer::WaitForAsyncDeletes(
-            MasterServiceTestPeer::BucketAllocator(service));
-        for (int i = 0; i < kBucket0Keys; ++i) {
+            const auto runs_before =
+                MasterServiceTestPeer::DfsEvictionParallelRunCount(service);
+            EXPECT_TRUE(
+                MasterServiceTestPeer::RunBucketDfsEviction(service, false));
+            EXPECT_EQ(
+                MasterServiceTestPeer::DfsEvictionParallelRunCount(service),
+                runs_before);
+            ImmutableBucketAllocatorTestPeer::WaitForAsyncDeletes(
+                MasterServiceTestPeer::BucketAllocator(service));
+            for (int i = 0; i < kBucket0Keys; ++i) {
+                const auto key =
+                    std::string("inline_evict_") + inline_env + "_" +
+                    std::to_string(i);
+                EXPECT_EQ(
+                    MasterServiceTestPeer::HasDfsReplicaInMetadata(service,
+                                                                   key),
+                    std::nullopt);
+            }
             EXPECT_EQ(MasterServiceTestPeer::HasDfsReplicaInMetadata(
-                          service, "inline_evict_" + std::to_string(i)),
-                      std::nullopt);
+                          service, active_key),
+                      std::optional<bool>(true));
+            EXPECT_EQ(MasterServiceTestPeer::GetDfsUsedBytes(service), 4096u);
         }
-        EXPECT_EQ(MasterServiceTestPeer::HasDfsReplicaInMetadata(
-                      service, "inline_evict_active"),
-                  std::optional<bool>(true));
-        EXPECT_EQ(MasterServiceTestPeer::GetDfsUsedBytes(service), 4096u);
     }
     std::error_code ec;
     std::filesystem::remove_all(root, ec);

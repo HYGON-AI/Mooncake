@@ -969,7 +969,23 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         dfs_config.low_utilization_evictions_per_tick;
     dfs_bucket_low_utilization_attempts_per_tick_ =
         dfs_config.low_utilization_eviction_attempts_per_tick;
-    dfs_eviction_concurrency_ = dfs_config.eviction_concurrency;
+    constexpr int kMaxDfsEvictionConcurrency = 64;
+    if (dfs_config.eviction_concurrency < 0) {
+        LOG(WARNING) << "Invalid MOONCAKE_DFS_EVICTION_CONCURRENCY="
+                     << dfs_config.eviction_concurrency
+                     << "; clamping to 1 (inline)";
+        dfs_eviction_concurrency_ = 1;
+    } else if (dfs_config.eviction_concurrency == 0) {
+        dfs_eviction_concurrency_ = 1;
+    } else if (dfs_config.eviction_concurrency > kMaxDfsEvictionConcurrency) {
+        LOG(WARNING) << "MOONCAKE_DFS_EVICTION_CONCURRENCY="
+                     << dfs_config.eviction_concurrency
+                     << " exceeds max " << kMaxDfsEvictionConcurrency
+                     << "; clamping to " << kMaxDfsEvictionConcurrency;
+        dfs_eviction_concurrency_ = kMaxDfsEvictionConcurrency;
+    } else {
+        dfs_eviction_concurrency_ = dfs_config.eviction_concurrency;
+    }
     if (!dfs_config.allocator_type_valid) {
         // An unknown allocator type is a configuration error, not something to
         // paper over by silently defaulting to SHARD.
@@ -8391,33 +8407,47 @@ bool MasterService::RunBucketDfsEvictionInternal(
                     }
                     std::atomic<bool> parallel_accepted{true};
                     if (dfs_eviction_worker_pool_.Run(pool_workers, [&](size_t wid) {
-                            const auto& indices = shard_indices[wid];
-                            if (indices.empty() ||
-                                !parallel_accepted.load(
-                                    std::memory_order_relaxed)) {
-                                return;
-                            }
-                            auto& res = worker_results[wid];
-                            res.leases.reserve(indices.size());
-                            auto worker_now = validate_now;
-                            size_t processed = 0;
-                            for (const uint32_t idx : indices) {
-                                if ((processed & 15) == 0 &&
+                            try {
+                                const auto& indices = shard_indices[wid];
+                                if (indices.empty() ||
                                     !parallel_accepted.load(
                                         std::memory_order_relaxed)) {
                                     return;
                                 }
-                                ++processed;
-                                const auto& candidate = candidates[idx];
-                                if (!validate_candidate(*ns, candidate,
-                                                        worker_now,
-                                                        res.leases)) {
-                                    res.rejected = true;
-                                    res.rejected_key = candidate.key;
-                                    parallel_accepted.store(
-                                        false, std::memory_order_relaxed);
-                                    return;
+                                auto& res = worker_results[wid];
+                                res.leases.reserve(indices.size());
+                                auto worker_now = validate_now;
+                                size_t processed = 0;
+                                for (const uint32_t idx : indices) {
+                                    if ((processed & 15) == 0 &&
+                                        !parallel_accepted.load(
+                                            std::memory_order_relaxed)) {
+                                        return;
+                                    }
+                                    ++processed;
+                                    const auto& candidate = candidates[idx];
+                                    if (!validate_candidate(*ns, candidate,
+                                                            worker_now,
+                                                            res.leases)) {
+                                        res.rejected = true;
+                                        res.rejected_key = candidate.key;
+                                        parallel_accepted.store(
+                                            false, std::memory_order_relaxed);
+                                        return;
+                                    }
                                 }
+                            } catch (const std::exception& e) {
+                                parallel_accepted.store(
+                                    false, std::memory_order_relaxed);
+                                LOG(ERROR)
+                                    << "DFS eviction validation worker " << wid
+                                    << " failed: " << e.what();
+                            } catch (...) {
+                                parallel_accepted.store(
+                                    false, std::memory_order_relaxed);
+                                LOG(ERROR)
+                                    << "DFS eviction validation worker " << wid
+                                    << " failed with unknown exception";
                             }
                         })) {
                         used_parallel_sharding = true;

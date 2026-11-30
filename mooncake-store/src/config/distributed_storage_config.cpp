@@ -19,7 +19,6 @@ namespace {
 // Bound background preallocation workers.
 constexpr int kMaxBucketCreateConcurrency = 8;
 constexpr int kMaxBucketDeleteConcurrency = 32;
-constexpr int kMaxDfsEvictionConcurrency = 64;
 
 bool ValidateEvictionSettings(const DistributedStorageConfig& config) {
     if (config.eviction_low_watermark < 0.0 ||
@@ -401,14 +400,6 @@ bool DistributedStorageConfig::ValidateForBucketAllocator() const {
                "in [0, "
             << kMaxBucketDeleteConcurrency
             << "], bucket_delete_concurrency=" << bucket_delete_concurrency;
-        return false;
-    }
-    if (eviction_concurrency < 1 ||
-        eviction_concurrency > kMaxDfsEvictionConcurrency) {
-        LOG(ERROR) << "DistributedStorageConfig: eviction_concurrency must be "
-                      "in [1, "
-                   << kMaxDfsEvictionConcurrency
-                   << "], eviction_concurrency=" << eviction_concurrency;
         return false;
     }
     if (batch_read_threads < 1 || batch_read_threads > kMaxBatchReadThreads) {
