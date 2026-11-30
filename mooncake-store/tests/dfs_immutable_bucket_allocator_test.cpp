@@ -2044,11 +2044,17 @@ class DeleteCountingAdapter : public PosixFsAdapter {
    public:
     std::string blocked;
     std::atomic<size_t> calls{0};
+    std::atomic<size_t> mtime_calls{0};
     tl::expected<void, ErrorCode> DeleteFile(const std::string& path) override {
         ++calls;
         if (path == blocked)
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         return PosixFsAdapter::DeleteFile(path);
+    }
+    tl::expected<void, ErrorCode> UpdateFileMtime(
+        const std::string& path) override {
+        ++mtime_calls;
+        return PosixFsAdapter::UpdateFileMtime(path);
     }
 };
 
@@ -2935,6 +2941,55 @@ TEST(ImmutableBucketAllocatorTest,
 
     auto replacement = alloc.RetireAndCreateReplacementAllocator();
     EXPECT_EQ(alloc.GetUsedBytes(), 0u);
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     RecoveryDisabledSkipsAllFlushIoEvenWithWriteContextEnabled) {
+    // Recovery disabled means nothing a flush would write can ever be read back:
+    // no `.meta` is recovered, and the seal-time mtime has no consumer. The
+    // flush must therefore do no filesystem I/O at all, including the mtime
+    // ioctl that write-context mode would otherwise hand to the master. This is
+    // what keeps a bucket rollover, which flushes inline on the allocating
+    // thread, free of blocking calls into a possibly stalled filesystem.
+    TempDir tmp("bucket_no_recovery_no_flush_io");
+    auto config = MakeEvictionConfig(tmp.path(), 2 * kAlignment, 4);
+    config.bucket_recovery_enabled = false;
+    config.posix_write_context_enabled = true;
+    config.fs_adapter_type = "posix";
+
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    auto adapter = std::make_unique<DeleteCountingAdapter>();
+    ASSERT_TRUE(adapter->Init(tmp.path()));
+    auto* io = adapter.get();
+    ImmutableBucketAllocatorTestPeer::SetAdapter(alloc, std::move(adapter));
+
+    auto b0 = alloc.Allocate("k0", 100);
+    ASSERT_TRUE(b0);
+    ASSERT_TRUE(alloc.MarkCommitted("k0", *b0));
+    // Rollover seals bucket 0, the point at which a write-context build would
+    // have marked its mtime dirty.
+    auto b1 = alloc.Allocate("k1", 2 * kAlignment);
+    ASSERT_TRUE(b1);
+    ASSERT_TRUE(alloc.MarkCommitted("k1", *b1));
+
+    // No `.meta`, no fsync, no mtime ioctl: nothing was even queued. The
+    // mtime counter is the signal that distinguishes this from a build that
+    // still refreshes the seal-time mtime under write-context mode, where the
+    // flushed count would also read zero.
+    EXPECT_EQ(alloc.FlushDirtyMetadata(), 0u);
+    EXPECT_EQ(io->mtime_calls.load(), 0u);
+    EXPECT_FALSE(std::filesystem::exists(BucketMetaFile(tmp, 0)));
+    EXPECT_FALSE(std::filesystem::exists(BucketMetaFile(tmp, 1)));
+
+    // Freeing a sealed bucket sets meta_dirty via MarkMetaDirtyLocked; the
+    // flush must still short-circuit instead of writing anything.
+    alloc.Free("k0", *b0);
+    EXPECT_EQ(alloc.FlushDirtyMetadata(), 0u);
+    EXPECT_EQ(io->mtime_calls.load(), 0u);
+    EXPECT_FALSE(std::filesystem::exists(BucketMetaFile(tmp, 0)));
+    // Only eviction unlinks data files; this flush counted no deletes either.
+    EXPECT_EQ(io->calls.load(), 0u);
 }
 
 TEST(ImmutableBucketAllocatorTest,

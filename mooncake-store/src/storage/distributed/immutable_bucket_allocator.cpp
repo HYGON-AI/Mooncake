@@ -1881,8 +1881,12 @@ void ImmutableBucketAllocator::Free(const std::string& key,
 }
 
 size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
-    if (!fs_adapter_ ||
-        (!bucket_recovery_enabled_ && !mtime_refresh_on_seal_)) {
+    // With recovery disabled nothing here is ever recovered: no `.meta` file is
+    // written, and the seal-time mtime refresh has no consumer either. Both are
+    // therefore skipped, so a flush costs no filesystem I/O at all. That matters
+    // because a rollover flushes inline on the allocating thread; an fsync or an
+    // ioctl to a stalled filesystem there would block a Master request.
+    if (!fs_adapter_ || !bucket_recovery_enabled_) {
         return 0;
     }
 
@@ -1899,8 +1903,9 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
         for (const auto& [bucket_id, bucket] : buckets_) {
             // An unsealed bucket is deliberately never written: it is still
             // being appended to, and its data is discarded on the next start.
-            const bool write_metadata =
-                bucket_recovery_enabled_ && bucket->meta_dirty;
+            // Recovery is enabled here (the early return above), so a dirty
+            // sealed bucket always owes a `.meta` write.
+            const bool write_metadata = bucket->meta_dirty;
             const bool touch_mtime = bucket->mtime_dirty;
             if (!bucket->sealed || (!write_metadata && !touch_mtime) ||
                 bucket->evicting) {
