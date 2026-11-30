@@ -193,6 +193,10 @@ class MasterServiceTestPeer {
         return service.bucket_allocator_->GetUsedBytes();
     }
 
+    static size_t DfsEvictionWorkerCount(const MasterService& service) {
+        return service.dfs_eviction_worker_pool_.WorkerCount();
+    }
+
     static bool InvalidateDfsBucket(MasterService& service, int64_t bucket_id) {
         return service.RunBucketDfsEvictionInternal(false, bucket_id);
     }

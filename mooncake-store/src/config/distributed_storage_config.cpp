@@ -20,6 +20,7 @@ namespace {
 constexpr int kMaxBatchReadThreads = 256;
 constexpr int kMaxBucketCreateConcurrency = 8;
 constexpr int kMaxBucketDeleteConcurrency = 32;
+constexpr int kMaxDfsEvictionConcurrency = 64;
 
 bool ValidateEvictionSettings(const DistributedStorageConfig& config) {
     if (config.eviction_low_watermark < 0.0 ||
@@ -264,6 +265,9 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.bucket_delete_concurrency = Environ::ReadOr(
         Variables::MOONCAKE_DFS_BUCKET_DELETE_CONCURRENCY,
         config.bucket_delete_concurrency);
+    config.eviction_concurrency = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_EVICTION_CONCURRENCY,
+        config.eviction_concurrency);
     config.batch_read_threads = Environ::ReadOr(
         Variables::MOONCAKE_DFS_BATCH_READ_THREADS, config.batch_read_threads);
     config.batch_read_merge_enabled = Environ::ReadOr(
@@ -312,6 +316,7 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", ready_bucket_target=" << ready_bucket_target
         << ", bucket_create_concurrency=" << bucket_create_concurrency
         << ", bucket_delete_concurrency=" << bucket_delete_concurrency
+        << ", eviction_concurrency=" << eviction_concurrency
         << ", batch_read_threads=" << batch_read_threads
         << ", batch_read_merge_enabled=" << batch_read_merge_enabled
         << ", direct_read_enabled=" << direct_read_enabled
@@ -400,6 +405,14 @@ bool DistributedStorageConfig::ValidateForBucketAllocator() const {
                "in [0, "
             << kMaxBucketDeleteConcurrency
             << "], bucket_delete_concurrency=" << bucket_delete_concurrency;
+        return false;
+    }
+    if (eviction_concurrency < 1 ||
+        eviction_concurrency > kMaxDfsEvictionConcurrency) {
+        LOG(ERROR) << "DistributedStorageConfig: eviction_concurrency must be "
+                      "in [1, "
+                   << kMaxDfsEvictionConcurrency
+                   << "], eviction_concurrency=" << eviction_concurrency;
         return false;
     }
     if (batch_read_threads < 1 || batch_read_threads > kMaxBatchReadThreads) {
