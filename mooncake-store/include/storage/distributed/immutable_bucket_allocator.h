@@ -547,9 +547,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     void UpdateBucketPoolMetricsLocked() const;
 
     // Ensures an active bucket exists with at least `required` bytes free.
-    // May temporarily release `lock` to create a bucket.
+    // Pool waits share the batch deadline. Synchronous filesystem creation and
+    // metadata flushes are not interrupted by this deadline.
     tl::expected<BucketPtr, ErrorCode> EnsureActiveBucket(
         std::unique_lock<std::mutex>& lock, uint64_t required,
+        std::chrono::steady_clock::time_point deadline,
         uint64_t allocation_alignment = 0);
 
     void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
@@ -600,6 +602,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     size_t ready_bucket_target_ = 4;
     size_t bucket_create_concurrency_ = 2;
     size_t bucket_delete_concurrency_ = 8;
+    std::chrono::milliseconds bucket_allocation_timeout_{25000};
 
     bool eviction_enabled_ = true;
     double eviction_high_watermark_ = 0.9;

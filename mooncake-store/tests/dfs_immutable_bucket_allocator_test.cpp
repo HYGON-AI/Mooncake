@@ -311,6 +311,146 @@ TEST(ImmutableBucketAllocatorTest, AllocateRejectsInvalidRequests) {
     EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 }
 
+// Keep the startup bucket available, then pause every background refill. The
+// shared state stays alive in the hook until the allocator joins its workers;
+// releasing on scope exit also makes fatal test assertions safe.
+class ScopedBucketRefillPause {
+   public:
+    explicit ScopedBucketRefillPause(ImmutableBucketAllocator& allocator) {
+        allocator.SetBeforeBucketPreallocateHookForTesting([state = state_] {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            if (++state->calls == 1) return;
+            state->blocked = true;
+            state->cv.notify_all();
+            state->cv.wait(lock, [&] { return state->released; });
+        });
+    }
+
+    ~ScopedBucketRefillPause() { Release(); }
+
+    bool WaitUntilBlocked() {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        return state_->cv.wait_for(lock, std::chrono::seconds(2),
+                                   [&] { return state_->blocked; });
+    }
+
+    void Release() {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->released = true;
+        state_->cv.notify_all();
+    }
+
+   private:
+    struct State {
+        std::mutex mutex;
+        std::condition_variable cv;
+        int calls = 0;
+        bool blocked = false;
+        bool released = false;
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+TEST(ImmutableBucketAllocatorTest,
+     StalledRefillTimesOutRollsBackAndRecoversWithoutCancellingCreation) {
+    TempDir tmp("bucket_refill_timeout");
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 1;
+    config.bucket_create_concurrency = 1;
+    config.bucket_allocation_timeout_ms = 50;
+    ImmutableBucketAllocator alloc;
+    ScopedBucketRefillPause pause(alloc);
+    ASSERT_TRUE(alloc.Init(config));
+
+    // Reserve in bucket 0, then block trying to place the second object. A
+    // timeout must roll back the first reservation as well.
+    auto batch = std::async(std::launch::async, [&] {
+        return alloc.BatchAllocate({{"partial", kBucketCapacity / 2},
+                                    {"needs_next", kBucketCapacity}});
+    });
+    const bool refill_blocked = pause.WaitUntilBlocked();
+    const auto status = batch.wait_for(std::chrono::seconds(1));
+    const auto state = ImmutableBucketAllocatorTestPeer::PoolWaitState(alloc);
+    // Unblock before asserting/getting so a regression cannot hang teardown.
+    pause.Release();
+    const auto results = batch.get();
+
+    ASSERT_TRUE(refill_blocked);
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(state.first, 0u);
+    EXPECT_EQ(state.second, 1u);  // Timeout did not cancel/reset the creator.
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_FALSE(results[0].success);
+    EXPECT_FALSE(results[1].success);
+    EXPECT_EQ(results[1].error, ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_EQ(alloc.GetUsedBytes(), 0u);
+    ASSERT_TRUE(ImmutableBucketAllocatorTestPeer::WaitForReadyBucket(alloc));
+    // The timed-out batch left no key-index entry or pending reservation.
+    auto retried = alloc.Allocate("partial", kBucketCapacity / 2);
+    ASSERT_TRUE(retried.has_value());
+    EXPECT_TRUE(alloc.MarkCommitted("partial", *retried));
+}
+
+TEST(ImmutableBucketAllocatorTest, StalledRefillReleasesConcurrentAllocators) {
+    TempDir tmp("bucket_refill_concurrent_timeout");
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 1;
+    config.bucket_create_concurrency = 1;
+    config.bucket_allocation_timeout_ms = 50;
+    ImmutableBucketAllocator alloc;
+    ScopedBucketRefillPause pause(alloc);
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_TRUE(alloc.Allocate("first", kBucketCapacity).has_value());
+    ASSERT_TRUE(pause.WaitUntilBlocked());
+
+    using AllocationResult = decltype(alloc.Allocate("", 0));
+    std::vector<std::future<AllocationResult>> requests;
+    for (int i = 0; i < 16; ++i) {
+        requests.push_back(std::async(std::launch::async, [&, i] {
+            return alloc.Allocate("waiter_" + std::to_string(i), kAlignment);
+        }));
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool all_returned = true;
+    for (auto& request : requests) {
+        all_returned &=
+            request.wait_until(deadline) == std::future_status::ready;
+    }
+    const auto state = ImmutableBucketAllocatorTestPeer::PoolWaitState(alloc);
+    pause.Release();
+    for (auto& request : requests) {
+        const auto result = request.get();
+        EXPECT_FALSE(result.has_value());
+        if (!result) {
+            EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+    }
+    EXPECT_TRUE(all_returned);
+    EXPECT_EQ(state.first, 0u);
+    EXPECT_EQ(state.second, 1u);
+}
+
+TEST(ImmutableBucketAllocatorTest, RefillCompletingWithinBudgetServesWaiters) {
+    TempDir tmp("bucket_refill_before_deadline");
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 1;
+    config.bucket_create_concurrency = 1;
+    config.bucket_allocation_timeout_ms = 1000;
+    ImmutableBucketAllocator alloc;
+    ScopedBucketRefillPause pause(alloc);
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_TRUE(alloc.Allocate("first", kBucketCapacity).has_value());
+    ASSERT_TRUE(pause.WaitUntilBlocked());
+    auto next = std::async(std::launch::async,
+                           [&] { return alloc.Allocate("next", kAlignment); });
+    pause.Release();
+    auto result = next.get();
+    ASSERT_TRUE(result.has_value());
+    EXPECT_NE(result->shard_idx, 0);
+    EXPECT_EQ(ImmutableBucketAllocatorTestPeer::PoolWaitState(alloc).first, 0u);
+}
+
 TEST(ImmutableBucketAllocatorTest,
      RetirePreservesInflightSynchronousBucketCreationState) {
     TempDir tmp("bucket_retire_inflight_creation");
@@ -2506,6 +2646,12 @@ TEST(DfsAllocatorConfigTest, DefaultsToShardAndValidatesBucketFields) {
     auto negative_ready_pool = bucket;
     negative_ready_pool.ready_bucket_target = -1;
     EXPECT_FALSE(negative_ready_pool.ValidateForBucketAllocator());
+
+    for (const int timeout_ms : {0, -1}) {
+        auto invalid_timeout = bucket;
+        invalid_timeout.bucket_allocation_timeout_ms = timeout_ms;
+        EXPECT_FALSE(invalid_timeout.ValidateForBucketAllocator());
+    }
 
     const std::string formatted = bucket.FormatStr();
     EXPECT_NE(formatted.find("allocator_type=bucket"), std::string::npos);

@@ -76,6 +76,10 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar ready_bucket_count{"MOONCAKE_DFS_READY_BUCKET_COUNT"};
     ScopedEnvVar bucket_create_concurrency{
         "MOONCAKE_DFS_BUCKET_CREATE_CONCURRENCY"};
+    ScopedEnvVar bucket_allocation_timeout{
+        "MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS"};
+    ScopedEnvVar batch_read_threads{"MOONCAKE_DFS_BATCH_READ_THREADS"};
+    ScopedEnvVar batch_read_merge{"MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED"};
     ScopedEnvVar direct_read{"MOONCAKE_DFS_DIRECT_READ_ENABLED"};
     ScopedEnvVar batch_get_timeout{"MOONCAKE_DFS_BATCH_GET_TIMEOUT_MS"};
     ScopedEnvVar batch_timeout_fixed{"MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS"};
@@ -132,6 +136,9 @@ TEST_F(DistributedStorageConfigTest, ReadsL4SettingsThroughTypedEnvironment) {
     env.bucket_recovery.Set("true");
     env.ready_bucket_count.Set("6");
     env.bucket_create_concurrency.Set("3");
+    env.bucket_allocation_timeout.Set("750");
+    env.batch_read_threads.Set("16");
+    env.batch_read_merge.Set("true");
     env.direct_read.Set("false");
     env.batch_get_timeout.Set("20000");
     env.batch_timeout_fixed.Set("700");
@@ -147,6 +154,11 @@ TEST_F(DistributedStorageConfigTest, ReadsL4SettingsThroughTypedEnvironment) {
     EXPECT_TRUE(config.bucket_recovery_enabled);
     EXPECT_EQ(config.ready_bucket_target, 6);
     EXPECT_EQ(config.bucket_create_concurrency, 3);
+    EXPECT_EQ(config.bucket_allocation_timeout_ms, 750);
+    EXPECT_NE(config.FormatStr().find("bucket_allocation_timeout_ms=750"),
+              std::string::npos);
+    EXPECT_EQ(config.batch_read_threads, 16);
+    EXPECT_TRUE(config.batch_read_merge_enabled);
     EXPECT_FALSE(config.direct_read_enabled);
     EXPECT_EQ(config.batch_get_timeout_ms, 20000U);
     EXPECT_EQ(config.batch_timeout_fixed_ms, 700U);
@@ -161,6 +173,7 @@ TEST_F(DistributedStorageConfigTest, InvalidL4SettingsKeepDefaultsAndValidation)
     env.low_utilization_attempts.Set("0");
     env.bucket_recovery.Set("invalid");
     env.ready_bucket_count.Set("not-an-int");
+    env.bucket_allocation_timeout.Set("not-an-int");
     env.batch_get_timeout.Set("-1");
     env.max_inflight_bytes.Set("18446744073709551616");
     env.force_replica.Set("invalid");
@@ -172,6 +185,8 @@ TEST_F(DistributedStorageConfigTest, InvalidL4SettingsKeepDefaultsAndValidation)
     EXPECT_EQ(config.low_utilization_eviction_attempts_per_tick, 8);
     EXPECT_FALSE(config.bucket_recovery_enabled);
     EXPECT_EQ(config.ready_bucket_target, defaults.ready_bucket_target);
+    EXPECT_EQ(config.bucket_allocation_timeout_ms,
+              defaults.bucket_allocation_timeout_ms);
     EXPECT_EQ(config.batch_get_timeout_ms, defaults.batch_get_timeout_ms);
     EXPECT_EQ(config.batch_get_max_inflight_bytes,
               defaults.batch_get_max_inflight_bytes);

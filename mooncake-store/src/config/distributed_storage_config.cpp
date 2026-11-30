@@ -257,6 +257,12 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.bucket_delete_concurrency = Environ::ReadOr(
         Variables::MOONCAKE_DFS_BUCKET_DELETE_CONCURRENCY,
         config.bucket_delete_concurrency);
+    config.eviction_concurrency = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_EVICTION_CONCURRENCY,
+        config.eviction_concurrency);
+    config.bucket_allocation_timeout_ms =
+        Environ::ReadOr(Variables::MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS,
+                        config.bucket_allocation_timeout_ms);
     config.batch_read_threads = Environ::ReadOr(
         Variables::MOONCAKE_DFS_BATCH_READ_THREADS, config.batch_read_threads);
     config.batch_read_merge_enabled = Environ::ReadOr(
@@ -303,16 +309,16 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", ready_bucket_target=" << ready_bucket_target
         << ", bucket_create_concurrency=" << bucket_create_concurrency
         << ", bucket_delete_concurrency=" << bucket_delete_concurrency
+        << ", eviction_concurrency=" << eviction_concurrency
+        << ", bucket_allocation_timeout_ms=" << bucket_allocation_timeout_ms
         << ", batch_read_threads=" << batch_read_threads
         << ", batch_read_merge_enabled=" << batch_read_merge_enabled
         << ", direct_read_enabled=" << direct_read_enabled
         << ", batch_get_timeout_ms=" << batch_get_timeout_ms
         << ", batch_timeout_fixed_ms=" << batch_timeout_fixed_ms
-        << ", batch_get_max_inflight_batches="
-        << batch_get_max_inflight_batches
+        << ", batch_get_max_inflight_batches=" << batch_get_max_inflight_batches
         << ", object_storage_config_path=" << object_storage_config_path
-        << ", batch_get_max_inflight_bytes="
-        << batch_get_max_inflight_bytes;
+        << ", batch_get_max_inflight_bytes=" << batch_get_max_inflight_bytes;
     return oss.str();
 }
 
@@ -370,6 +376,12 @@ bool DistributedStorageConfig::ValidateForBucketAllocator() const {
         LOG(ERROR) << "DistributedStorageConfig: ready_bucket_target must be "
                       "non-negative, ready_bucket_target="
                    << ready_bucket_target;
+        return false;
+    }
+    if (bucket_allocation_timeout_ms <= 0) {
+        LOG(ERROR) << "DistributedStorageConfig: bucket_allocation_timeout_ms "
+                      "must be positive, bucket_allocation_timeout_ms="
+                   << bucket_allocation_timeout_ms;
         return false;
     }
     if (bucket_create_concurrency < 1 ||
