@@ -425,6 +425,10 @@ class ObjectRoute {
     // small stripes keep each stall short.
     static constexpr size_t kStripeCount = 1024;
 
+    [[nodiscard]] static size_t StripeIndex(std::string_view key) {
+        return TransparentStringHash{}(key) % kStripeCount;
+    }
+
     // `observer`, when set, outlives the route; it hears of read releases
     // only when `report_reads` is set.
     explicit ObjectRoute(RouteObserver* observer = nullptr,
@@ -528,9 +532,6 @@ class ObjectRoute {
     friend class Guard;
     friend struct test::ObjectRouteTestPeer;
 
-    [[nodiscard]] static size_t StripeIndex(std::string_view key) {
-        return TransparentStringHash{}(key) % kStripeCount;
-    }
     [[nodiscard]] Stripe& StripeOf(std::string_view key) const {
         return stripes_[StripeIndex(key)];
     }

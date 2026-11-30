@@ -55,6 +55,13 @@ struct DistributedStorageConfig {
     int ready_bucket_target = 4;
     // BUCKET mode only: maximum number of concurrent bucket preallocations.
     int bucket_create_concurrency = 2;
+    // BUCKET mode only: number of background workers for asynchronous bucket
+    // deletion. Zero disables background workers and deletes synchronously.
+    int bucket_delete_concurrency = 8;
+    // BUCKET mode only: number of worker threads for parallel per-key
+    // validation and metadata erasure during DFS bucket eviction. Set to 1
+    // to execute inline on the calling thread.
+    int eviction_concurrency = 8;
     // BUCKET mode only: number of threads for parallel batch reads across
     // buckets. Set to 1 to disable parallelism. Must be in
     // [1, kMaxBatchReadThreads].
