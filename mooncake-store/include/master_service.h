@@ -2681,14 +2681,46 @@ class MasterService {
 
         void Start(size_t worker_count) {
             if (worker_count <= 1) return;
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_ || !workers_.empty()) return;
-            worker_count_.store(worker_count, std::memory_order_release);
-            workers_.reserve(worker_count);
-            for (size_t i = 0; i < worker_count; ++i) {
-                workers_.emplace_back(&DfsEvictionWorkerPool::WorkerLoop, this,
-                                      i);
+            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (stop_ || !workers_.empty()) return;
             }
+            std::vector<std::thread> created;
+            created.reserve(worker_count);
+            try {
+                for (size_t i = 0; i < worker_count; ++i) {
+                    created.emplace_back(&DfsEvictionWorkerPool::WorkerLoop,
+                                         this, i);
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stop_ = true;
+                }
+                work_cv_.notify_all();
+                for (auto& worker : created) {
+                    if (worker.joinable()) worker.join();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stop_ = false;
+                }
+                LOG(ERROR) << "Failed to start DFS eviction worker pool "
+                              "(requested="
+                           << worker_count << ", created=" << created.size()
+                           << "); falling back to inline eviction";
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) {
+                for (auto& worker : created) {
+                    if (worker.joinable()) worker.join();
+                }
+                return;
+            }
+            workers_ = std::move(created);
+            worker_count_.store(workers_.size(), std::memory_order_release);
         }
 
         void Stop() {
@@ -2710,11 +2742,19 @@ class MasterService {
             return worker_count_.load(std::memory_order_acquire);
         }
 
+        uint64_t ParallelRunCount() const noexcept {
+            return parallel_runs_.load(std::memory_order_acquire);
+        }
+
         template <typename Fn>
-        bool Run(Fn&& fn) {
+        bool Run(size_t expected_workers, Fn&& fn) {
             std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
             std::unique_lock<std::mutex> lock(mutex_);
-            if (stop_ || workers_.empty()) return false;
+            if (stop_ || workers_.empty() ||
+                workers_.size() != expected_workers) {
+                return false;
+            }
+            parallel_runs_.fetch_add(1, std::memory_order_relaxed);
             task_fn_ = [](void* ctx, size_t wid) {
                 (*static_cast<std::remove_reference_t<Fn>*>(ctx))(wid);
             };
@@ -2764,6 +2804,7 @@ class MasterService {
         std::condition_variable done_cv_;
         std::vector<std::thread> workers_;
         std::atomic<size_t> worker_count_{0};
+        std::atomic<uint64_t> parallel_runs_{0};
         bool stop_{false};
         uint64_t task_epoch_{0};
         std::atomic<size_t> remaining_workers_{0};

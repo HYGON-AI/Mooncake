@@ -8390,7 +8390,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
                             static_cast<uint32_t>(i));
                     }
                     std::atomic<bool> parallel_accepted{true};
-                    if (dfs_eviction_worker_pool_.Run([&](size_t wid) {
+                    if (dfs_eviction_worker_pool_.Run(pool_workers, [&](size_t wid) {
                             const auto& indices = shard_indices[wid];
                             if (indices.empty() ||
                                 !parallel_accepted.load(
@@ -8466,7 +8466,7 @@ bool MasterService::RunBucketDfsEvictionInternal(
                     bool erased_in_parallel = false;
                     if (used_parallel_sharding) {
                         erased_in_parallel = dfs_eviction_worker_pool_.Run(
-                            [&](size_t wid) {
+                            pool_workers, [&](size_t wid) {
                                 auto& res = worker_results[wid];
                                 for (const uint32_t idx : shard_indices[wid]) {
                                     erase_candidate(
