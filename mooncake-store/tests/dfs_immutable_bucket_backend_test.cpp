@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ylt/struct_pack.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -103,6 +104,18 @@ struct LegacyMetadataPayload {
     struct_pack::compatible<ObjectDataType, 1> data_type;
     struct_pack::compatible<bool, 1> hard_pinned;
 };
+struct LegacyGetReplicaListResponse {
+    std::vector<LegacyReplicaDescriptor> replicas;
+    uint64_t lease_ttl_ms{0};
+    std::optional<uint64_t> object_checksum;
+};
+struct LegacyStandbyObjectMetadata {
+    UUID client_id{0, 0};
+    uint64_t size{0};
+    std::vector<LegacyReplicaDescriptor> replicas;
+    std::string group_id;
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+};
 
 // The checksum-and-affinity-era layout of the payload: object_checksum is v3
 // and residency_affinity_id is v4, exactly as MetadataPayload has them today,
@@ -133,6 +146,50 @@ struct ChecksumMetadataPayload {
     struct_pack::compatible<uint64_t, 3> object_checksum;
     struct_pack::compatible<std::string, 4> residency_affinity_id;
 };
+struct ChecksumGetReplicaListResponse {
+    std::vector<ChecksumReplicaDescriptor> replicas;
+    uint64_t lease_ttl_ms{0};
+    std::optional<uint64_t> object_checksum;
+    struct_pack::compatible<std::string, 1> resolved_tenant_id;
+};
+struct ChecksumStandbyObjectMetadata {
+    UUID client_id{0, 0};
+    uint64_t size{0};
+    std::vector<ChecksumReplicaDescriptor> replicas;
+    std::string group_id;
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    struct_pack::compatible<bool, 1> hard_pinned;
+    struct_pack::compatible<std::string, 2> session_id;
+    struct_pack::compatible<uint64_t, 3> object_checksum;
+    struct_pack::compatible<std::string, 4> residency_affinity_id;
+};
+
+TEST(DfsEpochSerializationTest, WireTypeCodesMatchHistoricalLayouts) {
+    EXPECT_EQ(struct_pack::get_type_code<DistributedFSDescriptor>(),
+              struct_pack::get_type_code<LegacyDfsDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<DistributedFSDescriptor>(),
+              struct_pack::get_type_code<ChecksumDfsDescriptor>());
+
+    EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
+              struct_pack::get_type_code<LegacyReplicaDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
+              struct_pack::get_type_code<ChecksumReplicaDescriptor>());
+
+    EXPECT_EQ(struct_pack::get_type_code<GetReplicaListResponse>(),
+              struct_pack::get_type_code<LegacyGetReplicaListResponse>());
+    EXPECT_EQ(struct_pack::get_type_code<GetReplicaListResponse>(),
+              struct_pack::get_type_code<ChecksumGetReplicaListResponse>());
+
+    EXPECT_EQ(struct_pack::get_type_code<MetadataPayload>(),
+              struct_pack::get_type_code<LegacyMetadataPayload>());
+    EXPECT_EQ(struct_pack::get_type_code<MetadataPayload>(),
+              struct_pack::get_type_code<ChecksumMetadataPayload>());
+
+    EXPECT_EQ(struct_pack::get_type_code<StandbyObjectMetadata>(),
+              struct_pack::get_type_code<LegacyStandbyObjectMetadata>());
+    EXPECT_EQ(struct_pack::get_type_code<StandbyObjectMetadata>(),
+              struct_pack::get_type_code<ChecksumStandbyObjectMetadata>());
+}
 
 // allocation_generation must not share a compatible version with a sibling
 // field of the enclosing payload. struct_pack collects compatible versions
@@ -163,6 +220,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
     EXPECT_EQ(current->session_id.value_or(""), "session-x");
     ASSERT_EQ(current->replicas.size(), 1u);
     ASSERT_TRUE(current->replicas[0].is_dfs_replica());
+    EXPECT_EQ(current->replicas[0].get_dfs_descriptor().file_path,
+              "/dfs/bucket_1.data");
     // The old allocation never had an identity; it must read back as absent,
     // not as some unrelated field's value.
     EXPECT_FALSE(current->replicas[0].get_dfs_descriptor()
@@ -190,6 +249,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
         struct_pack::serialize(*current));
     ASSERT_TRUE(roundtrip.has_value());
     ASSERT_EQ(roundtrip->replicas.size(), 1u);
+    EXPECT_EQ(roundtrip->replicas[0].get_dfs_descriptor().file_path,
+              "/dfs/bucket_1.data");
     EXPECT_EQ(roundtrip->replicas[0].get_dfs_descriptor()
                   .allocation_generation.value_or(0),
               77u);
@@ -221,6 +282,7 @@ TEST(DfsEpochSerializationTest, OldAndNewOplogPayloadsRemainReadable) {
         EXPECT_EQ(current->group_id.value_or(""), "tenant-group");
         if (dfs) {
             auto& descriptor = current->replicas[0].get_dfs_descriptor();
+            EXPECT_EQ(descriptor.file_path, "/dfs/bucket_0.data");
             EXPECT_EQ(descriptor.MasterEpoch(), UUID{});
             descriptor.master_epoch = UUID{9, 10};
         }
@@ -233,10 +295,10 @@ TEST(DfsEpochSerializationTest, OldAndNewOplogPayloadsRemainReadable) {
                   dfs ? 4u : 0u);
         EXPECT_EQ(restored->size, old.size);
         if (dfs) {
-            EXPECT_EQ(std::get<LegacyDfsDescriptor>(
-                          restored->replicas[0].descriptor_variant)
-                          .offset,
-                      8192u);
+            const auto& restored_dfs = std::get<LegacyDfsDescriptor>(
+                restored->replicas[0].descriptor_variant);
+            EXPECT_EQ(restored_dfs.file_path, "/dfs/bucket_0.data");
+            EXPECT_EQ(restored_dfs.offset, 8192u);
         }
     }
 }
