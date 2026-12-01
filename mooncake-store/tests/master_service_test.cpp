@@ -14,6 +14,7 @@
 #include "storage/distributed/shard_allocator.h"
 #include "master_service.h"
 #include "metadata_store.h"
+#include "ha/snapshot/batch_oplog/codec.h"
 #include "common/shrink_buckets.h"
 #include "config/replica_selection_config.h"
 #include "master_service/master_service_test_peer.h"
@@ -23,6 +24,7 @@
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <ylt/struct_pack.hpp>
 #include <ylt/struct_json/json_reader.h>
 
 #include <algorithm>
@@ -9603,6 +9605,36 @@ struct LegacyMetadataPayload {
     struct_pack::compatible<std::string, 4> residency_affinity_id;
 };
 
+struct LegacyStandbyObjectMetadata {
+    UUID client_id{0, 0};
+    uint64_t size{0};
+    std::vector<LegacyReplicaDescriptor> replicas;
+    std::string group_id;
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    struct_pack::compatible<bool, 1> hard_pinned;
+    struct_pack::compatible<std::string, 2> session_id;
+    struct_pack::compatible<uint64_t, 3> object_checksum;
+    struct_pack::compatible<std::string, 4> residency_affinity_id;
+};
+
+struct LegacyStandbyObjectEntry {
+    std::string tenant_id{"default"};
+    std::string key;
+    LegacyStandbyObjectMetadata metadata;
+};
+
+struct LegacyStandbySnapshot {
+    uint64_t oplog_sequence_id{0};
+    std::vector<StandbySegmentInfo> segments;
+    std::vector<LegacyStandbyObjectEntry> objects;
+    struct_pack::compatible<WeightMetadataSnapshot, 1> weight_metadata;
+};
+
+struct LegacyBatchOpLogSnapshotObjectChunk {
+    uint64_t chunk_index{0};
+    std::vector<LegacyStandbyObjectEntry> objects;
+};
+
 }  // namespace
 
 TEST(DfsWireCompatibilityTest, TypeCodesAndBidirectionalSerializationMatchLegacy) {
@@ -9614,6 +9646,14 @@ TEST(DfsWireCompatibilityTest, TypeCodesAndBidirectionalSerializationMatchLegacy
               struct_pack::get_type_code<LegacyGetReplicaListResponse>());
     EXPECT_EQ(struct_pack::get_type_code<MetadataPayload>(),
               struct_pack::get_type_code<LegacyMetadataPayload>());
+    EXPECT_EQ(struct_pack::get_type_code<StandbyObjectMetadata>(),
+              struct_pack::get_type_code<LegacyStandbyObjectMetadata>());
+    EXPECT_EQ(struct_pack::get_type_code<StandbyObjectEntry>(),
+              struct_pack::get_type_code<LegacyStandbyObjectEntry>());
+    EXPECT_EQ(struct_pack::get_type_code<StandbySnapshot>(),
+              struct_pack::get_type_code<LegacyStandbySnapshot>());
+    EXPECT_EQ(struct_pack::get_type_code<BatchOpLogSnapshotObjectChunk>(),
+              struct_pack::get_type_code<LegacyBatchOpLogSnapshotObjectChunk>());
 
     const UUID epoch{101, 202};
     LegacyDistributedFSDescriptor legacy_dfs{
@@ -9696,6 +9736,96 @@ TEST(DfsWireCompatibilityTest, TypeCodesAndBidirectionalSerializationMatchLegacy
     EXPECT_EQ(roundtrip_dfs.file_path, "/dfs/bucket_000003.data");
     EXPECT_EQ(roundtrip_dfs.shard_idx, 3);
     EXPECT_EQ(roundtrip_dfs.allocation_generation.value_or(0), 99u);
+
+    // Legacy <-> current for StandbyObjectMetadata, StandbySnapshot, and
+    // BatchOpLogSnapshotObjectChunk.
+    LegacyStandbyObjectMetadata legacy_standby;
+    legacy_standby.client_id = UUID{33, 44};
+    legacy_standby.size = 1234;
+    legacy_standby.replicas = legacy_resp.replicas;
+    legacy_standby.group_id = "grp";
+    legacy_standby.data_type = ObjectDataType::UNKNOWN;
+    legacy_standby.hard_pinned = true;
+    legacy_standby.session_id = "sess";
+    legacy_standby.object_checksum = 0xBEEFULL;
+    legacy_standby.residency_affinity_id = "aff";
+
+    auto decoded_standby = struct_pack::deserialize<StandbyObjectMetadata>(
+        struct_pack::serialize(legacy_standby));
+    ASSERT_TRUE(decoded_standby.has_value());
+    ASSERT_EQ(decoded_standby->replicas.size(), 1u);
+    ASSERT_TRUE(decoded_standby->replicas[0].is_dfs_replica());
+    EXPECT_EQ(decoded_standby->replicas[0].get_dfs_descriptor().file_path,
+              "/dfs/bucket_000003.data");
+    EXPECT_EQ(decoded_standby->replicas[0].get_dfs_descriptor().shard_idx, 3);
+    EXPECT_EQ(
+        decoded_standby->replicas[0].get_dfs_descriptor().AllocationGeneration(),
+        99u);
+    EXPECT_EQ(decoded_standby->object_checksum.value_or(0), 0xBEEFULL);
+
+    auto roundtrip_legacy_standby =
+        struct_pack::deserialize<LegacyStandbyObjectMetadata>(
+            struct_pack::serialize(*decoded_standby));
+    ASSERT_TRUE(roundtrip_legacy_standby.has_value());
+    ASSERT_EQ(roundtrip_legacy_standby->replicas.size(), 1u);
+    EXPECT_EQ(std::get<LegacyDistributedFSDescriptor>(
+                  roundtrip_legacy_standby->replicas[0].descriptor_variant)
+                  .file_path,
+              "/dfs/bucket_000003.data");
+
+    LegacyStandbySnapshot legacy_snapshot;
+    legacy_snapshot.oplog_sequence_id = 42;
+    legacy_snapshot.objects.push_back(
+        LegacyStandbyObjectEntry{"default", "snap-key", legacy_standby});
+    auto decoded_snapshot = struct_pack::deserialize<StandbySnapshot>(
+        struct_pack::serialize(legacy_snapshot));
+    ASSERT_TRUE(decoded_snapshot.has_value());
+    EXPECT_EQ(decoded_snapshot->oplog_sequence_id, 42u);
+    ASSERT_EQ(decoded_snapshot->objects.size(), 1u);
+    ASSERT_EQ(decoded_snapshot->objects[0].metadata.replicas.size(), 1u);
+    EXPECT_EQ(decoded_snapshot->objects[0]
+                  .metadata.replicas[0]
+                  .get_dfs_descriptor()
+                  .file_path,
+              "/dfs/bucket_000003.data");
+    auto roundtrip_legacy_snapshot =
+        struct_pack::deserialize<LegacyStandbySnapshot>(
+            struct_pack::serialize(*decoded_snapshot));
+    ASSERT_TRUE(roundtrip_legacy_snapshot.has_value());
+    ASSERT_EQ(roundtrip_legacy_snapshot->objects.size(), 1u);
+    EXPECT_EQ(std::get<LegacyDistributedFSDescriptor>(
+                  roundtrip_legacy_snapshot->objects[0]
+                      .metadata.replicas[0]
+                      .descriptor_variant)
+                  .file_path,
+              "/dfs/bucket_000003.data");
+
+    LegacyBatchOpLogSnapshotObjectChunk legacy_chunk;
+    legacy_chunk.chunk_index = 5;
+    legacy_chunk.objects.push_back(
+        LegacyStandbyObjectEntry{"default", "chunk-key", legacy_standby});
+    auto decoded_chunk =
+        struct_pack::deserialize<BatchOpLogSnapshotObjectChunk>(
+            struct_pack::serialize(legacy_chunk));
+    ASSERT_TRUE(decoded_chunk.has_value());
+    EXPECT_EQ(decoded_chunk->chunk_index, 5u);
+    ASSERT_EQ(decoded_chunk->objects.size(), 1u);
+    EXPECT_EQ(decoded_chunk->objects[0]
+                  .metadata.replicas[0]
+                  .get_dfs_descriptor()
+                  .file_path,
+              "/dfs/bucket_000003.data");
+    auto roundtrip_legacy_chunk =
+        struct_pack::deserialize<LegacyBatchOpLogSnapshotObjectChunk>(
+            struct_pack::serialize(*decoded_chunk));
+    ASSERT_TRUE(roundtrip_legacy_chunk.has_value());
+    ASSERT_EQ(roundtrip_legacy_chunk->objects.size(), 1u);
+    EXPECT_EQ(std::get<LegacyDistributedFSDescriptor>(
+                  roundtrip_legacy_chunk->objects[0]
+                      .metadata.replicas[0]
+                      .descriptor_variant)
+                  .file_path,
+              "/dfs/bucket_000003.data");
 }
 
 TEST_F(MasterServiceTest, DfsWireExitsBackfillFilePathInBucketMode) {
