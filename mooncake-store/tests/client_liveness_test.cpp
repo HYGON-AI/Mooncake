@@ -12,6 +12,30 @@ namespace {
 
 using namespace std::chrono_literals;
 
+TEST(ClientLivenessRecordTest, ConsumerDoesNotRequireMetadataCleanup) {
+    ClientLivenessRecord record(ClientLivenessRecord::Clock::now());
+    EXPECT_EQ(record.MaxMemorySegmentBytes(), 0u);
+    EXPECT_FALSE(record.NeedsMetadataCleanup());
+    record.RecordMemorySegmentSize(0);
+    EXPECT_FALSE(record.NeedsMetadataCleanup());
+}
+
+TEST(ClientLivenessRecordTest, MemoryOwnershipHistoryCannotBeResetByEmptyRemount) {
+    ClientLivenessRecord record(ClientLivenessRecord::Clock::now());
+    record.RecordMemorySegmentSize(4096);
+    record.RecordMemorySegmentSize(0);
+    record.RecordMemorySegmentSize(1024);
+    EXPECT_EQ(record.MaxMemorySegmentBytes(), 4096u);
+    EXPECT_TRUE(record.NeedsMetadataCleanup());
+}
+
+TEST(ClientLivenessRecordTest, DiskOrRestoredOwnerRequiresCleanupWithoutMemory) {
+    ClientLivenessRecord record(ClientLivenessRecord::Clock::now());
+    record.RequireMetadataCleanup();
+    EXPECT_EQ(record.MaxMemorySegmentBytes(), 0u);
+    EXPECT_TRUE(record.NeedsMetadataCleanup());
+}
+
 TEST(ClientLivenessRecordTest, SuspicionWindowStartsAtActualTransition) {
     const auto initial = ClientLivenessRecord::TimePoint{};
     ClientLivenessRecord record(initial);

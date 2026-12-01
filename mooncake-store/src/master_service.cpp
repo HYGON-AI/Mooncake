@@ -2840,7 +2840,22 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
 
 bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
     bool quota_recompute_needed = false;
-    {
+    const bool skip_metadata_scan =
+        job.liveness &&
+        job.liveness->state() == ClientLivenessState::OFFLINE &&
+        !job.liveness->NeedsMetadataCleanup() &&
+        job.pending_prepare_segments.empty() && job.prepared_segments.empty();
+    if (skip_metadata_scan) {
+        // A consumer's Put writes into other clients' storage. Its writer ID
+        // does not make those replicas affiliated with this liveness record.
+        // No storage was ever provided, so neither global scan nor storage
+        // readiness/state locks are needed to retire this client.
+        job.metadata_cleanup_accepted = true;
+        job.local_ssd_unregistered = true;
+        LOG(INFO) << "client_id=" << job.client_id
+                  << ", action=skip_client_offboarding_metadata_scan"
+                  << ", reason=no_storage_owned";
+    } else {
         std::shared_lock readiness_lock(remount_readiness_mutex_);
         std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
 
@@ -3537,12 +3552,14 @@ std::shared_ptr<ClientLivenessRecord> MasterService::RecordRestoreKnownOwner(
     const UUID& owner) {
     if (const auto existing = client_liveness_records_.find(owner);
         existing != client_liveness_records_.end()) {
+        existing->second->RequireMetadataCleanup();
         return existing->second;
     }
     auto [record, inserted] = new_known_owner_records.try_emplace(
         owner, std::make_shared<ClientLivenessRecord>(
                    ClientLivenessRecord::Clock::now()));
     (void)inserted;
+    record->second->RequireMetadataCleanup();
     return record->second;
 }
 
@@ -5986,6 +6003,9 @@ auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // AddReplica also supports clients without a LOCAL_DISK registration
+    // when offloading is disabled. Preserve their cleanup obligation too.
+    client_liveness->RequireMetadataCleanup();
     replica.bindClientLiveness(client_liveness);
     return AddReplicaForRetainedClient(client_id, key, tenant_id, replica);
 }
@@ -8903,6 +8923,10 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
                 master_state_mutex_);
             err =
                 local_ssd_manager_.RegisterClient(client_id, enable_offloading);
+            if (err == ErrorCode::OK ||
+                err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
+                record->RequireMetadataCleanup();
+            }
             return err == ErrorCode::OK ||
                    err == ErrorCode::SEGMENT_ALREADY_EXISTS;
         });
@@ -9123,6 +9147,7 @@ auto MasterService::NotifyOffloadSuccess(
         Replica replica(client_id, metadata.data_size,
                         metadata.transport_endpoint, ReplicaStatus::COMPLETE,
                         record);
+        record->RequireMetadataCleanup();
         bool handled_existing_object = false;
         bool added_new_local_disk_replica = false;
         {
