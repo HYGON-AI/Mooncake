@@ -2922,7 +2922,11 @@ TEST_F(DfsBackendTest, ConcurrentWritesWithReopenPreserveData) {
     std::atomic<int> failures{0};
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&, i]() {
-            const DistributedFSDescriptor desc{{}, i * kBlock, kBlock, kBlock, 0};
+            const DistributedFSDescriptor desc{{},
+                                               i * kBlock,
+                                               kBlock,
+                                               kBlock,
+                                               0};
             auto results = backend->BatchWrite(
                 {{"key_" + std::to_string(i),
                   desc,

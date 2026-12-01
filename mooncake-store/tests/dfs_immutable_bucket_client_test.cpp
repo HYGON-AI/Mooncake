@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "client_service.h"
+#include "l4/real_client_read_internal.h"
 #include "crc_checksum.h"
 #include "../src/config/client_object_checksum_config.h"
 #include "master_metric_manager.h"
@@ -1129,6 +1130,49 @@ TEST_F(DfsBucketClientTest, DfsReadRetryRejectsChangedObjectView) {
     auto retry = PrepareDfsReadRetry(without_checksum, original);
     ASSERT_FALSE(retry);
     EXPECT_EQ(retry.error(), ErrorCode::DFS_STALE_HANDLE);
+}
+
+TEST_F(DfsBucketClientTest, SessionCacheRefreshChecksAllocationGeneration) {
+    const auto lease =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto make_query = [&](const std::string& path,
+                          std::optional<uint64_t> generation,
+                          int shard_idx = 0, uint64_t offset = 0,
+                          UUID epoch = UUID{1, 1}) {
+        Replica::Descriptor dfs{};
+        dfs.status = ReplicaStatus::COMPLETE;
+        DistributedFSDescriptor desc{path, offset, 4096, 4096, shard_idx};
+        desc.master_epoch = epoch;
+        desc.allocation_generation = generation;
+        dfs.descriptor_variant = std::move(desc);
+        return QueryResult({dfs}, lease, 123);
+    };
+
+    const auto base = make_query("/mnt/a/bucket_000000.data", 42);
+    // Equal non-zero generation is compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42)));
+    // Differing file_path with matching physical fields remains compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/b/bucket_000000.data", 42)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(base, make_query("", 42)));
+    // Unequal non-zero generations must be rejected.
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 43)));
+    // Legacy/zero generation on either side stays compatible.
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", std::nullopt)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 0)));
+    EXPECT_TRUE(l4::CompatibleSessionCacheRefresh(
+        make_query("/mnt/a/bucket_000000.data", 0), base));
+    // Mismatched shard_idx, offset, or master_epoch is rejected.
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 1, 0)));
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 0, 4096)));
+    EXPECT_FALSE(l4::CompatibleSessionCacheRefresh(
+        base, make_query("/mnt/a/bucket_000000.data", 42, 0, 0, UUID{1, 2})));
 }
 
 TEST_F(DfsBucketClientTest, StaleReadsRejectChangedObjectViewBeforeRetry) {

@@ -1547,12 +1547,16 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
     MarkMetaDirtyLocked(bucket);
 
     auto index_it = key_index_.find(key);
-    if (index_it != key_index_.end() && index_it->second == bucket.bucket_id) {
+    const bool erased_index =
+        index_it != key_index_.end() && index_it->second == bucket.bucket_id;
+    if (erased_index) {
         key_index_.erase(index_it);
-        ShrinkBucketsIfSparse(key_index_);
     }
 
     bucket.entries.erase(entry_it);
+    if (erased_index) {
+        ShrinkBucketsIfSparse(key_index_);
+    }
 }
 
 ImmutableBucketAllocator::BucketEntry*
@@ -1943,9 +1947,10 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     }
     TrackLowUtilizationLocked(*bucket);
     auto index_it = key_index_.find(key);
-    if (index_it != key_index_.end() && index_it->second == bucket->bucket_id) {
+    const bool erased_index =
+        index_it != key_index_.end() && index_it->second == bucket->bucket_id;
+    if (erased_index) {
         key_index_.erase(index_it);
-        ShrinkBucketsIfSparse(key_index_);
     }
     // The tombstone must survive a restart so the key cannot come back, but the
     // master calls Free() while holding a metadata shard lock, so no I/O may
@@ -1957,6 +1962,9 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     // revives COMMITTED entries, and the master's own metadata (which no longer
     // references the key) is the authority on visibility.
     MarkMetaDirtyLocked(*bucket);
+    if (erased_index) {
+        ShrinkBucketsIfSparse(key_index_);
+    }
 }
 
 size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
@@ -2523,7 +2531,6 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
             key_index_.erase(indexed);
         }
     }
-    ShrinkBucketsIfSparse(key_index_);
     it->second->evicting = true;
     ++evicting_bucket_count_;
     RemoveFromLowUtilizationLocked(pending.bucket_id_);
@@ -2533,6 +2540,7 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
     bucket.bucket_id_ = pending.bucket_id_;
     bucket.identity_ = std::move(pending.bucket_identity_);
     pending.owner_ = nullptr;
+    ShrinkBucketsIfSparse(key_index_);
     return bucket;
 }
 

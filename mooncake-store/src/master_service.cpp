@@ -8338,8 +8338,11 @@ bool MasterService::RunBucketDfsEvictionInternal(
                        return matches_candidate(replica, candidate) && replica.is_processing();
                    }) &&
                    (invalidating_missing_bucket ||
-                    (!metadata.IsHardPinned() && metadata.IsLeaseExpired(now) &&
-                     (!IsSoftPinActive(metadata, candidate.key, tenant_id, now) || allow_evict_soft_pinned_objects_)));
+                    (!metadata.IsHardPinned() &&
+                     metadata.IsLeaseExpired(now) &&
+                     (!IsSoftPinActive(metadata, candidate.key, tenant_id,
+                                       now) ||
+                      allow_evict_soft_pinned_objects_)));
         };
         bool accepted = true;
         bool committed = false;

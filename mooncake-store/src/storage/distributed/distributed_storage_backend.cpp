@@ -151,7 +151,6 @@ DistributedStorageBackend::DistributedStorageBackend(
       root_binding_(std::make_shared<const DfsRootBinding>(
           DfsRootBinding{std::move(expected_root_identity), {}})),
       root_dir_(distributed_config.fsdir),
-      descriptor_root_dir_(distributed_config.fsdir),
       bucket_epoch_identity_(root_binding_->identity) {
     CHECK((fs_adapter_ != nullptr) != (object_storage_adapter_ != nullptr))
         << "DistributedStorageBackend: exactly one I/O adapter is required";
@@ -1360,7 +1359,7 @@ DistributedStorageBackend::GetOrOpenShard(
     if (shard) {
         std::lock_guard shard_lock(shard->mutex);
         // Cache entries live until backend teardown. Once opened for the
-        // requested mode, return the cached handle directly with zero path work.
+        // requested mode, return the cached handle with zero path work.
         if ((write ? shard->write_fd.load() : shard->read_fd) >= 0) {
             return shard;
         }

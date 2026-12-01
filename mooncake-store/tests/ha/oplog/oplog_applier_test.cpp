@@ -1028,7 +1028,8 @@ TEST_F(OpLogApplierTest, TestApplyPutEnd_InvalidPayload) {
     // Corrupted non-empty payload on a new key must fail without storing empty
     // metadata or advancing expected_sequence_id_.
     std::string invalid_data = "{invalid data}";
-    OpLogEntry invalid_new = MakeEntry(1, OpType::PUT_END, "key1", invalid_data);
+    OpLogEntry invalid_new =
+        MakeEntry(1, OpType::PUT_END, "key1", invalid_data);
     EXPECT_FALSE(applier_->ApplyOpLogEntry(invalid_new));
     EXPECT_EQ(1u, applier_->GetExpectedSequenceId());
     EXPECT_FALSE(mock_metadata_store_->Exists("key1"));

@@ -280,7 +280,8 @@ std::optional<int64_t> ReadDfsBucketCreateFailureTotal() {
 
 std::string BucketDataFile(const TempDir& tmp, int64_t bucket_id) {
     return tmp.file("bucket_" +
-                    ImmutableBucketAllocator::FormatBucketId(bucket_id) + ".data");
+                    ImmutableBucketAllocator::FormatBucketId(bucket_id) +
+                    ".data");
 }
 
 TEST(ImmutableBucketAllocatorTest, AllocateReturnsBucketIdAndObjectOffset) {
@@ -2345,9 +2346,10 @@ TEST(ImmutableBucketAllocatorTest, ReadableDescriptorSurvivesConcurrentEviction)
     // While the transaction is open, the bucket's files are still present, so a
     // reader that already holds a descriptor can complete its I/O. Deletion
     // only happens in CommitEviction, after the master dropped the replica.
-    EXPECT_TRUE(std::filesystem::exists(BucketDataFile(tmp, descs[0].shard_idx)));
+    const std::string bucket_path = BucketDataFile(tmp, descs[0].shard_idx);
+    EXPECT_TRUE(std::filesystem::exists(bucket_path));
     alloc.AbortEviction(std::move(pending));
-    EXPECT_TRUE(std::filesystem::exists(BucketDataFile(tmp, descs[0].shard_idx)));
+    EXPECT_TRUE(std::filesystem::exists(bucket_path));
 }
 
 TEST(ImmutableBucketAllocatorTest, MetadataFlushCannotOutliveEvictedBucket) {
@@ -3533,51 +3535,62 @@ TEST(ImmutableBucketAllocatorTest,
      BatchAllocateRollbackUnreservesIndexBeforeErasingEntry) {
     TempDir tmp("bucket_key_index_rollback");
     ImmutableBucketAllocator alloc;
-    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), 256 * kAlignment, 4)));
+    // Cap at 1 bucket (8 aligned slots) so a valid batch overflows mid-way
+    // in EnsureActiveBucket and triggers reverse UnreserveInBucketLocked.
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), 8 * kAlignment, 1)));
 
-    // Pre-populate both SSO and heap-allocated keys.
-    for (int i = 0; i < 8; ++i) {
-        const std::string k =
+    // Pre-populate both SSO and heap-allocated keys (2 of 8 slots).
+    std::vector<std::string> pre_keys;
+    for (int i = 0; i < 2; ++i) {
+        std::string k =
             (i % 2 == 0) ? ("k" + std::to_string(i))
                          : ("pre_existing_long_key_" + std::to_string(i));
         auto d = alloc.Allocate(k, 64);
         ASSERT_TRUE(d.has_value());
         ASSERT_TRUE(alloc.MarkCommitted(k, *d));
+        pre_keys.push_back(std::move(k));
     }
+    const uint64_t used_before = alloc.GetUsedBytes();
+    const size_t buckets_before = alloc.GetBucketCount();
+    ASSERT_EQ(used_before, 2 * kAlignment);
+    ASSERT_EQ(buckets_before, 1u);
 
+    // 7 valid requests (7 * kAlignment > 6 remaining slots): first 6 reserve,
+    // 7th fails EnsureActiveBucket and triggers UnreserveInBucketLocked.
     std::vector<BatchAllocateRequest> requests;
     std::vector<std::string> rollback_keys;
-    for (int i = 0; i < 64; ++i) {
+    for (int i = 0; i < 7; ++i) {
         std::string k = (i % 2 == 0)
                             ? ("rb" + std::to_string(i))
                             : ("rollback_long_heap_key_" + std::to_string(i));
         rollback_keys.push_back(k);
         requests.push_back({std::move(k), 64});
     }
-    // Invalid size=0 triggers reverse rollback via UnreserveInBucketLocked.
-    requests.push_back({"rb_trigger_fail", 0});
 
     auto results = alloc.BatchAllocate(requests);
     ASSERT_EQ(results.size(), requests.size());
     for (const auto& r : results) {
         EXPECT_FALSE(r.success);
     }
+    EXPECT_EQ(results.back().error, ErrorCode::NO_AVAILABLE_HANDLE);
     requests.clear();  // Destroy request strings before probing key_index_.
 
+    EXPECT_EQ(alloc.GetUsedBytes(), used_before);
+    EXPECT_EQ(alloc.GetBucketCount(), buckets_before);
     for (const auto& k : rollback_keys) {
         EXPECT_FALSE(alloc.GetBucketIdForKey(k).has_value());
     }
-    for (int i = 0; i < 8; ++i) {
-        const std::string k =
-            (i % 2 == 0) ? ("k" + std::to_string(i))
-                         : ("pre_existing_long_key_" + std::to_string(i));
-        EXPECT_TRUE(alloc.GetBucketIdForKey(k).has_value());
+    for (const auto& k : pre_keys) {
+        EXPECT_EQ(alloc.GetBucketIdForKey(k), 0);
     }
-    for (const auto& k : rollback_keys) {
-        auto d = alloc.Allocate(k, 64);
-        ASSERT_TRUE(d.has_value()) << k;
-        EXPECT_TRUE(alloc.MarkCommitted(k, *d));
+
+    // Subsequent allocation in the remaining 6 slots still succeeds cleanly.
+    for (size_t i = 0; i < 6; ++i) {
+        auto d = alloc.Allocate(rollback_keys[i], 64);
+        ASSERT_TRUE(d.has_value()) << rollback_keys[i];
+        EXPECT_TRUE(alloc.MarkCommitted(rollback_keys[i], *d));
     }
+    EXPECT_EQ(alloc.GetUsedBytes(), 8 * kAlignment);
 }
 
 TEST(ImmutableBucketAllocatorTest,

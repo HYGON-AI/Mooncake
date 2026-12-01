@@ -8488,8 +8488,8 @@ TEST_F(MasterServiceTest, DfsBucketEvictionKeepsReplacementAndOldReaders) {
         auto read = service.GetReplicaList("replace", TenantId::Default());
         ASSERT_TRUE(read);
         ASSERT_NE(FindDfsDescriptor(read->replicas), nullptr);
-        const std::string new_file =
-            BucketPath(root, FindDfsDescriptor(read->replicas)->get_dfs_descriptor());
+        const std::string new_file = BucketPath(
+            root, FindDfsDescriptor(read->replicas)->get_dfs_descriptor());
         EXPECT_NE(new_file, old_file);
         EXPECT_TRUE(std::filesystem::exists(old_file));
         MasterServiceTestPeer::ExpireDfsDeletions(service);
@@ -9637,7 +9637,8 @@ struct LegacyBatchOpLogSnapshotObjectChunk {
 
 }  // namespace
 
-TEST(DfsWireCompatibilityTest, TypeCodesAndBidirectionalSerializationMatchLegacy) {
+TEST(DfsWireCompatibilityTest,
+     TypeCodesAndBidirectionalSerializationMatchLegacy) {
     EXPECT_EQ(struct_pack::get_type_code<DistributedFSDescriptor>(),
               struct_pack::get_type_code<LegacyDistributedFSDescriptor>());
     EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
@@ -9652,8 +9653,9 @@ TEST(DfsWireCompatibilityTest, TypeCodesAndBidirectionalSerializationMatchLegacy
               struct_pack::get_type_code<LegacyStandbyObjectEntry>());
     EXPECT_EQ(struct_pack::get_type_code<StandbySnapshot>(),
               struct_pack::get_type_code<LegacyStandbySnapshot>());
-    EXPECT_EQ(struct_pack::get_type_code<BatchOpLogSnapshotObjectChunk>(),
-              struct_pack::get_type_code<LegacyBatchOpLogSnapshotObjectChunk>());
+    EXPECT_EQ(
+        struct_pack::get_type_code<BatchOpLogSnapshotObjectChunk>(),
+        struct_pack::get_type_code<LegacyBatchOpLogSnapshotObjectChunk>());
 
     const UUID epoch{101, 202};
     LegacyDistributedFSDescriptor legacy_dfs{
@@ -9758,9 +9760,10 @@ TEST(DfsWireCompatibilityTest, TypeCodesAndBidirectionalSerializationMatchLegacy
     EXPECT_EQ(decoded_standby->replicas[0].get_dfs_descriptor().file_path,
               "/dfs/bucket_000003.data");
     EXPECT_EQ(decoded_standby->replicas[0].get_dfs_descriptor().shard_idx, 3);
-    EXPECT_EQ(
-        decoded_standby->replicas[0].get_dfs_descriptor().AllocationGeneration(),
-        99u);
+    EXPECT_EQ(decoded_standby->replicas[0]
+                  .get_dfs_descriptor()
+                  .AllocationGeneration(),
+              99u);
     EXPECT_EQ(decoded_standby->object_checksum.value_or(0), 0xBEEFULL);
 
     auto roundtrip_legacy_standby =
@@ -9981,8 +9984,8 @@ TEST_F(MasterServiceTest, DfsWireExitsBackfillShardPathAndKeepCompactMemory) {
                   root + "/dfs_shard_000.data");
     }
 
-    // MasterService internal replicas keep file_path empty (40B DfsReplicaData),
-    // while OpLog serialization populates file_path on the wire MetadataPayload.
+    // MasterService internal replicas keep file_path empty (40B DfsReplicaData)
+    // while OpLog serialization populates file_path on the wire payload.
     {
         MasterService service;
         const auto context = PrepareSimpleSegment(service);
