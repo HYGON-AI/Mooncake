@@ -2561,6 +2561,11 @@ TEST(DfsAllocatorInterfaceTest, BothImplementationsWorkPolymorphically) {
         EXPECT_EQ(desc->object_size, 100u);
         EXPECT_GT(desc->aligned_size, 0u);
         EXPECT_GT(allocator->GetTotalCapacity(), 0u);
+        const std::string resolved_path =
+            allocator->ResolveFilePath(desc->shard_idx);
+        EXPECT_FALSE(resolved_path.empty());
+        EXPECT_TRUE(std::filesystem::exists(resolved_path));
+        EXPECT_TRUE(allocator->ResolveFilePath(-1).empty());
 
         allocator->UpdateAccess("poly_key", *desc);
         allocator->Free("poly_key", *desc);

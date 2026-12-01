@@ -869,6 +869,7 @@ class MasterService {
         -> tl::expected<DfsBucketSnapshotResponse, ErrorCode>;
 
     UUID GetDfsMasterEpoch() const;
+    std::string ResolveDfsFilePath(int shard_idx) const;
 
     /**
      * @brief Client polls whether master has requested a full SSD clear

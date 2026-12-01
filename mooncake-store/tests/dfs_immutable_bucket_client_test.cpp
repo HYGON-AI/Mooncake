@@ -1075,7 +1075,8 @@ TEST_F(DfsBucketClientTest, DfsReadRetryPreservesReplicaFilter) {
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     Replica::Descriptor dfs{};
     dfs.status = ReplicaStatus::COMPLETE;
-    dfs.descriptor_variant = DistributedFSDescriptor{0, 4096, 4096, 0};
+    dfs.descriptor_variant =
+        DistributedFSDescriptor{"bucket.data", 0, 4096, 4096, 0};
     dfs.get_dfs_descriptor().master_epoch = UUID{1, 1};
     const QueryResult original({dfs}, lease, 123);
     dfs.get_dfs_descriptor().master_epoch = UUID{1, 2};
@@ -1106,7 +1107,8 @@ TEST_F(DfsBucketClientTest, DfsReadRetryRejectsChangedObjectView) {
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     Replica::Descriptor dfs{};
     dfs.status = ReplicaStatus::COMPLETE;
-    dfs.descriptor_variant = DistributedFSDescriptor{0, 4096, 4096, 0};
+    dfs.descriptor_variant =
+        DistributedFSDescriptor{"bucket.data", 0, 4096, 4096, 0};
     const QueryResult original({dfs}, lease, 123);
     for (const uint64_t size : {2048, 8192}) {
         auto changed = dfs;

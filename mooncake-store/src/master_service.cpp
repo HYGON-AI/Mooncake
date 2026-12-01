@@ -12463,6 +12463,14 @@ void MasterService::HttpMetadataCleanupThreadFunc() {
     LOG(INFO) << "HTTP metadata cleanup worker stopped";
 }
 
+std::string MasterService::ResolveDfsFilePath(int shard_idx) const {
+    if (use_kvcs_ || shard_idx < 0) {
+        return {};
+    }
+    const auto* allocator = dfs_allocator_.get();
+    return allocator ? allocator->ResolveFilePath(shard_idx) : std::string{};
+}
+
 std::string MasterService::SerializeMetadataForOpLog(
     const ObjectMetadata& metadata) const {
     const auto all_replicas = metadata.GetAllReplicas();
@@ -12483,6 +12491,14 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.client_id = metadata.client_id;
     payload.size = metadata.TotalLength();
     payload.replicas = replicas;
+    for (auto& replica : payload.replicas) {
+        if (replica.is_dfs_replica()) {
+            auto& dfs = replica.get_dfs_descriptor();
+            if (dfs.file_path.empty()) {
+                dfs.file_path = ResolveDfsFilePath(dfs.shard_idx);
+            }
+        }
+    }
     payload.group_id = metadata.group_id;
     payload.session_id = metadata.session_id;
     payload.data_type = metadata.data_type;

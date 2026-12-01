@@ -380,6 +380,7 @@ struct LocalDiskReplicaData {
 };
 
 struct DistributedFSDescriptor {
+    std::string file_path;
     uint64_t offset = 0;
     uint64_t object_size = 0;
     uint64_t aligned_size = 0;
@@ -405,8 +406,8 @@ struct DistributedFSDescriptor {
     uint64_t AllocationGeneration() const {
         return allocation_generation.value_or(0);
     }
-    YLT_REFL(DistributedFSDescriptor, offset, object_size, aligned_size,
-             shard_idx, master_epoch, allocation_generation);
+    YLT_REFL(DistributedFSDescriptor, file_path, offset, object_size,
+             aligned_size, shard_idx, master_epoch, allocation_generation);
 };
 
 struct DfsReplicaData {
@@ -429,6 +430,7 @@ struct DfsReplicaData {
 
     [[nodiscard]] DistributedFSDescriptor ToDescriptor() const noexcept {
         DistributedFSDescriptor desc{
+            {},
             offset,
             object_size,
             aligned_size,

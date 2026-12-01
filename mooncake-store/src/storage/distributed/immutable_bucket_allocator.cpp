@@ -197,6 +197,13 @@ bool ImmutableBucketAllocator::IsBatchBoundaryCompatible(uint64_t boundary,
            boundary <= capacity && capacity % boundary == 0;
 }
 
+std::string ImmutableBucketAllocator::ResolveFilePath(int shard_idx) const {
+    if (shard_idx < 0 || fsdir_.empty()) {
+        return {};
+    }
+    return BucketDataPath(static_cast<int64_t>(shard_idx));
+}
+
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     const DistributedStorageConfig& config) {
     if (initialized_.load(std::memory_order_acquire)) return {};

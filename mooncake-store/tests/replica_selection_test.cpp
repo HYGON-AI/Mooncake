@@ -73,10 +73,9 @@ Replica::Descriptor MakeLocalDisk(const std::string& endpoint) {
 }
 
 Replica::Descriptor MakeDfs(const std::string& path) {
-    (void)path;
     Replica::Descriptor d;
     d.id = 0;
-    d.descriptor_variant = DistributedFSDescriptor{0, 1024, 4096, 0};
+    d.descriptor_variant = DistributedFSDescriptor{path, 0, 1024, 4096, 0};
     d.status = ReplicaStatus::COMPLETE;
     return d;
 }
