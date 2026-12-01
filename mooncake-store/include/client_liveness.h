@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -77,6 +78,31 @@ class ClientLivenessRecord {
 
     [[nodiscard]] bool ShouldRetainResources() const {
         return state() != ClientLivenessState::OFFLINE;
+    }
+
+    // Keep the largest segment ever provided by this client incarnation.
+    // Unmount must not reset this: stale replicas may still reference it.
+    void RecordMemorySegmentSize(size_t bytes) {
+        auto previous = max_memory_segment_bytes_.load(std::memory_order_acquire);
+        while (previous < bytes &&
+               !max_memory_segment_bytes_.compare_exchange_weak(
+                   previous, bytes, std::memory_order_acq_rel)) {
+        }
+    }
+
+    [[nodiscard]] size_t MaxMemorySegmentBytes() const {
+        return max_memory_segment_bytes_.load(std::memory_order_acquire);
+    }
+
+    // Local disk and restored ownership also require a metadata sweep, even
+    // if this incarnation has not mounted a memory segment.
+    void RequireMetadataCleanup() {
+        metadata_cleanup_required_.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool NeedsMetadataCleanup() const {
+        return MaxMemorySegmentBytes() != 0 ||
+               metadata_cleanup_required_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] std::optional<ServingGuard> TryAcquireServingGuard() {
@@ -186,6 +212,8 @@ class ClientLivenessRecord {
     }
 
     std::atomic<ClientLivenessState> state_{ClientLivenessState::ACTIVE};
+    std::atomic<size_t> max_memory_segment_bytes_{0};
+    std::atomic<bool> metadata_cleanup_required_{false};
     std::mutex transition_mutex_;
     TimePoint last_liveness_at_;
     TimePoint suspected_since_{};

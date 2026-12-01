@@ -212,6 +212,9 @@ ErrorCode ScopedSegmentAccess::MountSegment(
             }
         }
         segment_manager_->RefreshActiveClientMetric(client_id);
+        if (client_liveness) {
+            client_liveness->RecordMemorySegmentSize(mounted.size);
+        }
         return ErrorCode::SEGMENT_ALREADY_EXISTS;
     }
     const uintptr_t buffer = segment.base;
@@ -226,6 +229,9 @@ ErrorCode ScopedSegmentAccess::MountSegment(
             if (segment_manager_->cxl_global_allocator_ == nullptr) {
                 LOG(ERROR) << "Cxl global allocator has not been initialized.";
                 return ErrorCode::INTERNAL_ERROR;
+            }
+            if (client_liveness) {
+                client_liveness->RecordMemorySegmentSize(size);
             }
             auto registration =
                 segment_manager_->allocator_manager_.addAllocator(
@@ -272,6 +278,9 @@ ErrorCode ScopedSegmentAccess::MountSegment(
     allocator->SetLocality(segment.locality);
 
     allocator->AttachUsageTracker(segment_manager_->usage_tracker_);
+    if (client_liveness) {
+        client_liveness->RecordMemorySegmentSize(size);
+    }
     auto registration = segment_manager_->allocator_manager_.addAllocator(
         segment.name, allocator, std::move(client_liveness));
     segment_manager_->client_segments_[client_id].push_back(segment.id);
@@ -297,6 +306,10 @@ void ScopedSegmentAccess::BindClientLiveness(
                 segment_manager_->mounted_segments_.find(segment_id);
             if (mounted_it != segment_manager_->mounted_segments_.end() &&
                 mounted_it->second.allocator_registration) {
+                if (client_liveness) {
+                    client_liveness->RecordMemorySegmentSize(
+                        mounted_it->second.segment.size);
+                }
                 mounted_it->second.allocator_registration->BindClientLiveness(
                     client_liveness);
             }
