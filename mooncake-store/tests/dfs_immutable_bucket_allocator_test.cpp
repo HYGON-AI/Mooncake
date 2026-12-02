@@ -3020,9 +3020,9 @@ TEST(ImmutableBucketAllocatorTest,
     auto l2 = alloc.CommitEvictionLogical(alloc.PrepareInvalidation(b2->shard_idx));
     auto l3 = alloc.CommitEvictionLogical(alloc.PrepareInvalidation(b3->shard_idx));
     ASSERT_TRUE(l2 && l3);
-    io->blocked = b2->file_path;
+    io->blocked = BucketDataFile(tmp, b2->shard_idx);
     EXPECT_FALSE(alloc.DeleteEvictedBucket(std::move(*l2)));
-    io->blocked = b3->file_path;
+    io->blocked = BucketDataFile(tmp, b3->shard_idx);
     EXPECT_FALSE(alloc.DeleteEvictedBucket(std::move(*l3)));
     EXPECT_TRUE(alloc.PrepareEvictionForAllocationFailure().Empty());
 
@@ -3341,7 +3341,7 @@ TEST(ImmutableBucketAllocatorTest,
 
     // Failing async delete records failure backoff and releases in-flight
     // accounting so RetryFailedEvictions can retry later.
-    io->SetBlockedPath(d0->file_path);
+    io->SetBlockedPath(BucketDataFile(tmp, d0->shard_idx));
     auto l0 = alloc.CommitEvictionLogical(alloc.PrepareEvictionForAllocationFailure());
     ASSERT_TRUE(l0);
     ASSERT_TRUE(alloc.EnqueueDeleteEvictedBucket(std::move(*l0)));
