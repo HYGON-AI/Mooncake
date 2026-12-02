@@ -24,15 +24,13 @@ using route::ObjectRoute;
 using test::ObjectRouteTestPeer;
 using test::PublishObject;
 
-// The lease the object under `key` holds, read under the key's read lock and
-// the envelope's own lease lock; null when the key holds no object.
+// The shared lease bound to this key, if any.
 std::shared_ptr<Lease> LeaseOf(const ObjectRoute& route, std::string_view key) {
     auto guard = route.Read(key);
     if (!guard) {
         return nullptr;
     }
-    SpinLocker locker(&guard->metadata().lock);
-    return guard->metadata().lease_;
+    return guard->metadata().GroupLease();
 }
 
 // Tears down whatever `key` holds; false when it holds nothing.
@@ -208,7 +206,7 @@ TEST(ObjectRouteTest, PublishAfterTearDownOnTheSameGuardReplacesTheObject) {
         second = test::PublishEnvelope(guard, "g2");
         ASSERT_TRUE(guard.has_object());
         EXPECT_EQ(guard.generation(), second);
-        EXPECT_EQ(guard.metadata().group_id, "g2");
+        EXPECT_EQ(guard.metadata().GroupId(), "g2");
     }
     EXPECT_NE(second, first);
     EXPECT_EQ(route.ObjectCount(), 1u);
@@ -244,10 +242,14 @@ TEST(ObjectRouteTest, PublishLeavesAnUngroupedObjectOnItsOwnLease) {
     // An ungrouped object joins no group and keeps the never-granted lease
     // its envelope was constructed with: present, its own, and expired.
     EXPECT_TRUE(route.GroupMembers("").empty());
-    const auto lease = LeaseOf(route, "k1");
-    ASSERT_NE(lease, nullptr);
-    EXPECT_NE(lease.get(), LeaseOf(route, "k2").get());
-    EXPECT_TRUE(route.Read("k1")->metadata().IsLeaseExpired());
+    auto first = route.Read("k1");
+    auto second = route.Read("k2");
+    ASSERT_TRUE(first && second);
+    EXPECT_FALSE(first->metadata().GroupLease());
+    EXPECT_FALSE(second->metadata().GroupLease());
+    EXPECT_NE(&first->metadata().ActiveLease(),
+              &second->metadata().ActiveLease());
+    EXPECT_TRUE(first->metadata().IsLeaseExpired());
 }
 
 TEST(ObjectRouteTest, TearDownDropsOnlyItsOwnMembership) {
@@ -315,16 +317,13 @@ TEST(ObjectRouteTest, RebuildGroupStateRegroupsMembersOnTheLatestDeadline) {
     const auto restore_lease = [&](std::string_view key, int seconds) {
         auto guard = route.Write(key);
         ASSERT_TRUE(guard.has_value());
-        auto lease = std::make_shared<Lease>();
-        lease->ExtendTo(at(seconds));
-        SpinLocker locker(&guard->metadata().lock);
-        guard->metadata().lease_ = std::move(lease);
+        guard->metadata().ActiveLease().SetDeadline(at(seconds));
     };
     restore_lease("k1", 100);
     restore_lease("k2", 300);
     restore_lease("k3", 200);
     restore_lease("solo", 50);
-    const auto solo_lease = LeaseOf(route, "solo");
+    EXPECT_FALSE(LeaseOf(route, "solo"));
 
     route.RebuildGroupState();
 
@@ -342,8 +341,10 @@ TEST(ObjectRouteTest, RebuildGroupStateRegroupsMembersOnTheLatestDeadline) {
     EXPECT_NE(g2_lease.get(), g1_lease.get());
     EXPECT_EQ(g2_lease->ExpiresAt(), at(200));
     // An ungrouped object keeps its own lease.
-    EXPECT_EQ(LeaseOf(route, "solo").get(), solo_lease.get());
-    EXPECT_EQ(solo_lease->ExpiresAt(), at(50));
+    auto solo = route.Read("solo");
+    ASSERT_TRUE(solo);
+    EXPECT_FALSE(solo->metadata().GroupLease());
+    EXPECT_EQ(solo->metadata().EvictionDeadline(), at(50));
     EXPECT_EQ(route.ObjectCount(), 4u);
 }
 
@@ -1039,7 +1040,8 @@ TEST(ObjectRouteTest, ChurnKeepsTheRouteAndTheGroupConsistent) {
                 continue;
             }
             pairs_observed.fetch_add(1, std::memory_order_relaxed);
-            if (first->metadata().lease_ != second->metadata().lease_ ||
+            if (first->metadata().GroupLease() !=
+                    second->metadata().GroupLease() ||
                 !is_member("k1") || !is_member("k2")) {
                 violation();
             }

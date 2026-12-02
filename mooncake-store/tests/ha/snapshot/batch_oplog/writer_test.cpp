@@ -795,8 +795,8 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     MasterServiceTestPeer::MetadataAccessorRO accessor(
         &restored, MasterServiceTestPeer::ObjectIdentity{tenant, key});
     ASSERT_TRUE(accessor.Exists());
-    EXPECT_EQ("opaque-unit", accessor.Get().residency_affinity_id);
-    EXPECT_EQ("write-session", accessor.Get().session_id);
+    EXPECT_EQ("opaque-unit", accessor.Get().ResidencyAffinityId());
+    EXPECT_EQ("write-session", accessor.Get().SessionId());
 }
 
 TEST_F(BatchOpLogSnapshotWriterTest, WritesAndVerifiesMultipleChunks) {

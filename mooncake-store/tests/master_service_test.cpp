@@ -1058,7 +1058,7 @@ TEST_F(MasterServiceTest,
             MasterServiceTestPeer(service).MakeObjectIdentityForRequest(
                 "shared-key", TenantId("pin-a")));
         EXPECT_TRUE(accessor.Get().IsHardPinned());
-        EXPECT_EQ(accessor.Get().session_id,
+        EXPECT_EQ(accessor.Get().SessionId(),
                   std::optional<std::string>("writing-session"));
         return accessor.Get().EvictionDeadline();
     };
@@ -8496,6 +8496,102 @@ TEST_F(MasterServiceTest, DfsBucketEvictionKeepsReplacementAndOldReaders) {
         EXPECT_EQ(MasterServiceTestPeer::RetryDfsDeletions(service), 1u);
         EXPECT_FALSE(std::filesystem::exists(old_file));
         EXPECT_TRUE(std::filesystem::exists(new_file));
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest, DfsBucketEvictionKeepsRemovedKeyAfterLeaseExtension) {
+    const auto root = MakeDfsTestRoot("evict_remove_only");
+    ScopedBucketDfsEnv env(root, "4096", "4", "0", "0.5", "0.25");
+    {
+        MasterService service(MasterServiceConfig::builder()
+                                  .set_default_kv_lease_ttl(60000)
+                                  .build());
+        const auto context = PrepareSimpleSegment(service);
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        std::string old_file;
+        for (const auto* key : {"victim", "active"}) {
+            auto start = service.PutStart(context.client_id, key,
+                                          TenantId::Default(), 3000, config);
+            ASSERT_TRUE(start.has_value());
+            if (std::string(key) == "victim") {
+                old_file = BucketPath(
+                    root, FindDfsDescriptor(*start)->get_dfs_descriptor());
+            }
+            ASSERT_TRUE(service.PutEnd(context.client_id, key,
+                                       TenantId::Default(), ReplicaType::ALL));
+        }
+        EXPECT_TRUE(MasterServiceTestPeer::DuringDfsEvictionAfterValidation(
+            service, [&] {
+                auto writer = std::async(std::launch::async, [&] {
+                    ASSERT_TRUE(
+                        service.GetReplicaList("victim", TenantId::Default()));
+                    ASSERT_TRUE(
+                        service.Remove("victim", TenantId::Default(), true));
+                });
+                EXPECT_EQ(writer.wait_for(std::chrono::seconds(5)),
+                          std::future_status::ready);
+                writer.get();
+            }));
+        EXPECT_FALSE(
+            service.GetReplicaList("victim", TenantId::Default()).has_value());
+        EXPECT_TRUE(std::filesystem::exists(old_file));
+        MasterServiceTestPeer::ExpireDfsDeletions(service);
+        EXPECT_EQ(MasterServiceTestPeer::RetryDfsDeletions(service), 1u);
+        EXPECT_FALSE(std::filesystem::exists(old_file));
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST_F(MasterServiceTest,
+       DfsBucketEvictionConcurrentSecondEvictionPreservesOldReaderLease) {
+    const auto root = MakeDfsTestRoot("evict_concurrent_lease");
+    ScopedBucketDfsEnv env(root, "4096", "4", "0", "0.5", "0.25");
+    {
+        MasterService service(MasterServiceConfig::builder()
+                                  .set_default_kv_lease_ttl(60000)
+                                  .build());
+        const auto context = PrepareSimpleSegment(service);
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        std::string k1_file;
+        for (const auto* key : {"k1", "k2", "k3"}) {
+            auto start = service.PutStart(context.client_id, key,
+                                          TenantId::Default(), 3000, config);
+            ASSERT_TRUE(start.has_value());
+            if (std::string(key) == "k1") {
+                k1_file = BucketPath(
+                    root, FindDfsDescriptor(*start)->get_dfs_descriptor());
+            }
+            ASSERT_TRUE(service.PutEnd(context.client_id, key,
+                                       TenantId::Default(), ReplicaType::ALL));
+        }
+        EXPECT_TRUE(MasterServiceTestPeer::DuringDfsEvictionAfterValidation(
+            service, [&] {
+                auto second_eviction = std::async(std::launch::async, [&] {
+                    MasterServiceTestPeer(service).RunDfsEvictionForTesting();
+                });
+                EXPECT_EQ(second_eviction.wait_for(std::chrono::seconds(5)),
+                          std::future_status::ready);
+                second_eviction.get();
+
+                auto reader_and_remover = std::async(std::launch::async, [&] {
+                    ASSERT_TRUE(
+                        service.GetReplicaList("k1", TenantId::Default()));
+                    ASSERT_TRUE(
+                        service.Remove("k1", TenantId::Default(), true));
+                });
+                EXPECT_EQ(reader_and_remover.wait_for(std::chrono::seconds(5)),
+                          std::future_status::ready);
+                reader_and_remover.get();
+            }));
+        EXPECT_TRUE(std::filesystem::exists(k1_file));
+        MasterServiceTestPeer::ExpireDfsDeletions(service);
+        EXPECT_GE(MasterServiceTestPeer::RetryDfsDeletions(service), 1u);
+        EXPECT_FALSE(std::filesystem::exists(k1_file));
     }
     std::filesystem::remove_all(root);
 }
