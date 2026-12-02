@@ -8076,7 +8076,7 @@ TEST_F(MasterServiceTest, AsyncDfsBucketDeleteFailureBrakesAndRetries) {
                 ASSERT_TRUE(service.Remove(pad, TenantId::Default(), true));
             }
         }
-        const auto& first = descriptors[0].file_path;
+        const std::string first = BucketPath(root, descriptors[0]);
         std::filesystem::rename(first, first + ".backup");
         ASSERT_TRUE(std::filesystem::create_directory(first));
         std::ofstream(first + "/blocked") << "block async deletion";
