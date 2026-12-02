@@ -1711,6 +1711,10 @@ class MasterService {
     void RestoreRecoveredDfsReplicas(bool rebuild_metadata);
     bool PrepareDfsRootForInitialization(
         const DistributedStorageConfig& dfs_config);
+    bool ValidateDfsRootFilesystem(const std::string& root,
+                                   int root_fd = -1) const;
+    bool PublishDfsRootIdentity(const std::string& root,
+                                const std::string& identity);
     DfsInitResult InitDfsAllocatorFromEnvironment(
         const MasterServiceConfig& config);
     void DfsAllocatorRetryThreadFunc();
@@ -2300,11 +2304,14 @@ class MasterService {
     uint64_t dfs_root_guard_inode_{0};
     bool dfs_root_guard_ready_{false};
     bool dfs_root_recovery_needed_{false};
+    bool dfs_root_identity_repair_pending_{false};
     bool dfs_root_replacement_lost_data_{false};
     std::atomic<bool> dfs_root_recovery_in_progress_{false};
     // Test-only synchronization point after slow recovery preparation and
     // before the short snapshot commit barrier.
     std::function<void()> dfs_root_recovery_before_commit_hook_;
+    // Test-only boundary after identity root validation, before file creation.
+    std::function<void()> dfs_root_identity_before_publish_hook_;
     // Test-only synchronization point after a batch reservation and before
     // any per-key metadata insertion.
     std::function<void()> dfs_batch_reservation_hook_;

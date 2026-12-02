@@ -254,7 +254,23 @@ grep -E "dfe_provider|ahe_provider" master.log client.log
 export MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT=0        # 退回旧紧凑布局
 export MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=0      # 关闭读合并
 export MOONCAKE_DFS_BATCH_READ_THREADS=32           # 读并发上限
+export MOONCAKE_DFS_BATCH_READ_STRIDE=2             # 合并读任务交错步长，1 为顺序
 ```
+
+### 6.1 1209 功能迁入回归
+
+H2D descriptor 复用、分组 kernel 和非对齐向量拷贝保留在 AHE。
+公有 wheel 不携带 provider 或 kernel，ABI 仍为 DFE v3、AHE v1。
+
+在同一 DTK 测试环境完成 `bash private/package_private_ext.sh` 后运行：
+
+```bash
+HSA_USERPTR_FOR_PAGED_MEM=0 \
+  python3 private/tests/ahe_provider_smoke.py "$PWD/private/dist"
+```
+
+AHE 用例覆盖 kernel 入口、descriptor 重用、稀疏尾批次、非对齐源/目标和 DMA 回退。
+仍需按第 2–4 层验证公有 loader、无 provider 回退和有 provider 的完整调用链。
 
 ---
 

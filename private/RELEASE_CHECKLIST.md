@@ -12,7 +12,7 @@ the private `.so` files unless every item passes.
       `libmooncake_dfe.so.1`；启用 AHE 时同时生成 `libmooncake_ahe.so.1` 与
       `mc_copy_kernel.co`，且三者同目录。
 - [ ] 私有库 ABI 版本与公有 `mooncake_private_ext_abi.h` 一致
-      （DFE v2、AHE v1）；不一致时公有侧必须安全降级。
+      （DFE v3、AHE v1）；不一致时公有侧必须安全降级。
 - [ ] 符号收窄：`nm -D --defined-only private/dist/libmooncake_dfe.so.1`
       只暴露 `mooncake_dfe_extension_get`；AHE 同理只暴露
       `mooncake_ahe_extension_get`。

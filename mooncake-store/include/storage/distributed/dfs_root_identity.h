@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <ylt/reflection/user_reflect_macro.hpp>
 
 #include "types.h"
 
@@ -52,6 +53,11 @@ inline bool ParseDfsWriteContextCapability(std::string_view contents,
     }
     return false;
 }
+struct DfsRootBinding {
+    std::string identity;
+    UUID epoch{};
+};
+YLT_REFL(DfsRootBinding, identity, epoch);
 
 inline std::string SerializeDfsRootIdentity(const std::string& cluster_id,
                                             const UUID& token) {
