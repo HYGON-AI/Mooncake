@@ -4832,6 +4832,103 @@ TEST_F(MasterServiceTest, SetSegmentStatusRejectsSegmentUnderDrainJob) {
 
 // ===================== Client Offboarding Tests =====================
 
+TEST_F(MasterServiceTest,
+       ConsumerOffboardingSkipsLockedMetadataAndPreservesRemoteReplicas) {
+    MasterService service;
+    auto segment = MakeSegment("consumer_offboarding_remote_segment");
+    const UUID provider = generate_uuid();
+    const UUID consumer = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(segment, provider));
+    ASSERT_TRUE(service.ReMountSegment({}, consumer));
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.preferred_segment = segment.name;
+    const std::string key = "consumer_written_remote_key";
+    ASSERT_TRUE(service.PutStart(consumer, key, TenantId::Default(), 1024,
+                                 config));
+    ASSERT_TRUE(service.PutEnd(consumer, {key, std::nullopt},
+                               TenantId::Default(), ReplicaType::MEMORY));
+
+    const auto liveness = FindClientLivenessForTest(service, consumer);
+    ASSERT_TRUE(liveness);
+    ASSERT_FALSE(liveness->NeedsMetadataCleanup());
+    const auto now = ClientLivenessRecord::Clock::now();
+    ASSERT_EQ(liveness->Evaluate(now, std::chrono::seconds::zero(),
+                                 std::chrono::seconds::zero()),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    MasterMetricManager::instance().client_liveness_became_suspected();
+    ASSERT_EQ(liveness->Evaluate(now, std::chrono::seconds::zero(),
+                                 std::chrono::seconds::zero()),
+              ClientLivenessTransition::BECAME_OFFLINE);
+    MasterMetricManager::instance().client_liveness_became_offline();
+
+    ClientOffboardingJob job;
+    job.client_id = consumer;
+    job.liveness = liveness;
+    // A full scan would eventually wait for this unrelated key. Release it
+    // before joining even on failure, so a regression cannot hang the test.
+    auto held_key = std::make_unique<MasterServiceTestPeer::MetadataAccessorRW>(
+        &service, MasterServiceTestPeer(service).MakeObjectIdentityForRequest(
+                      key, TenantId::Default()));
+    auto cleanup = std::async(std::launch::async, [&] {
+        return ProcessClientOffboardingForTest(service, job);
+    });
+    const auto status = cleanup.wait_for(std::chrono::seconds(2));
+    held_key.reset();
+    EXPECT_EQ(status, std::future_status::ready);
+    ASSERT_TRUE(cleanup.get());
+    EXPECT_TRUE(job.metadata_cleanup_accepted);
+    EXPECT_TRUE(job.local_ssd_unregistered);
+    EXPECT_FALSE(FindClientLivenessForTest(service, consumer));
+    auto exists = service.ExistKey(key, TenantId::Default());
+    ASSERT_TRUE(exists);
+    EXPECT_TRUE(*exists);
+}
+
+TEST_F(MasterServiceTest, UnmountedMemoryProviderStillRequiresMetadataCleanup) {
+    MasterService service;
+    auto segment = MakeSegment("unmounted_provider_history");
+    const UUID provider = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(segment, provider));
+    const auto liveness = FindClientLivenessForTest(service, provider);
+    ASSERT_TRUE(liveness);
+    EXPECT_EQ(liveness->MaxMemorySegmentBytes(), segment.size);
+    ASSERT_TRUE(service.UnmountSegment(segment.id, provider));
+    ASSERT_TRUE(service.ReMountSegment({}, provider));
+    EXPECT_TRUE(liveness->NeedsMetadataCleanup());
+    EXPECT_EQ(liveness->MaxMemorySegmentBytes(), segment.size);
+}
+
+TEST_F(MasterServiceTest, DiskProviderRequiresCleanupWithoutMemorySegment) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_offload(true).build());
+    const UUID provider = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(provider, true));
+    const auto liveness = FindClientLivenessForTest(service, provider);
+    ASSERT_TRUE(liveness);
+    EXPECT_EQ(liveness->MaxMemorySegmentBytes(), 0u);
+    EXPECT_TRUE(liveness->NeedsMetadataCleanup());
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(provider));
+    EXPECT_TRUE(liveness->NeedsMetadataCleanup());
+}
+
+TEST_F(MasterServiceTest, UnregisteredDiskReplicaOwnerStillRequiresCleanup) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_offload(false).build());
+    const UUID provider = generate_uuid();
+    ASSERT_TRUE(service.ReMountSegment({}, provider));
+    const auto liveness = FindClientLivenessForTest(service, provider);
+    ASSERT_TRUE(liveness);
+    ASSERT_FALSE(liveness->NeedsMetadataCleanup());
+    Replica replica(provider, 1024, "unregistered_disk_owner",
+                    ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(service.AddReplica(provider, "disk_owner_key",
+                                   TenantId::Default(), replica));
+    EXPECT_EQ(liveness->MaxMemorySegmentBytes(), 0u);
+    EXPECT_TRUE(liveness->NeedsMetadataCleanup());
+}
+
 TEST_F(MasterServiceTest, ClientOffboardingRetryPolicy) {
     EXPECT_EQ(ClientOffboardingRetryDelayForTest(1), std::chrono::seconds(1));
     EXPECT_EQ(ClientOffboardingRetryDelayForTest(2), std::chrono::seconds(2));
