@@ -17,3 +17,14 @@ set_target_properties(
 
 install(TARGETS mooncake_dfe
         LIBRARY DESTINATION "${MOONCAKE_PRIVATE_EXT_INSTALL_DIR}")
+
+# Standalone check for the run-planning arithmetic. It links no project code, so
+# it also runs on a machine that cannot build the provider itself.
+option(MOONCAKE_ENABLE_DFE_TEST "Build the run-planner check" ON)
+
+if(MOONCAKE_ENABLE_DFE_TEST)
+    add_executable(dfe_run_planner_test dfe_run_planner_test.cpp)
+    target_include_directories(dfe_run_planner_test PRIVATE
+                               "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME dfe_run_planner_test COMMAND dfe_run_planner_test)
+endif()

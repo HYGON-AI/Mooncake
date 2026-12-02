@@ -26,7 +26,9 @@ option(MOONCAKE_ENABLE_DFE "Build the DFS data-plane provider" ON)
 option(MOONCAKE_ENABLE_AHE "Build the accelerator H2D provider (requires HIP)"
        OFF)
 
+# ctest must be enabled at the top level to register the provider's checks.
 if(MOONCAKE_ENABLE_DFE)
+    enable_testing()
     add_subdirectory(dfe)
 endif()
 

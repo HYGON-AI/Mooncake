@@ -32,6 +32,27 @@ bash private/package_private_ext.sh
 | `MOONCAKE_EXT_DIR` | provider 目录；按固定文件名查找，未设置时回落 `/opt/mooncake/plugins` |
 | `MOONCAKE_ENABLE_EXT` | `0` 时两个 provider 都不加载（等价于"无 .so"） |
 
+### DFS 批次对齐参数的进程侧配置
+
+`MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` 由 `libmooncake_dfe.so.1` 在各进程
+中分别读取，不是 master 下发给 client 的动态参数。因此，使用默认值以外的
+配置时，**master 和所有 client 进程都必须设置相同的值**：
+
+```bash
+# master 和每个 client 都设置，例如：
+export MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT=524288
+```
+
+- master 使用该值决定 bucket 内批次起始 offset 是否对齐；
+- client 使用该值决定写入聚合超过 4 MiB 时的切分边界；
+- 环境变量在每个进程内首次使用时解析并缓存，运行中修改环境变量不会影响
+  已启动的进程，修改后需要重启对应进程；
+- 未设置时两侧都使用默认值 `524288`（512 KiB）；
+- 设置为 `0` 时表示关闭批次对齐。要完整恢复紧凑布局，master 和所有
+  client 都必须设置为 `0`，不能只修改 master；
+- master 与 client 使用不同的非零值时，功能仍可能正常，但写入切分边界
+  与 bucket 放置边界不一致，无法保证预期的对齐收益。
+
 > 私有库**自身不打任何日志**（避免泄露）。效果通过"加载状态日志 + 行为差异 +
 > 性能"三类证据判断。
 
