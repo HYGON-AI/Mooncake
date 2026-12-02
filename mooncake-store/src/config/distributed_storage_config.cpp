@@ -16,7 +16,8 @@
 
 namespace mooncake {
 namespace {
-// Bound background preallocation workers.
+// Bound parallel bucket staging buffers and background preallocation workers.
+constexpr int kMaxBatchReadThreads = 256;
 constexpr int kMaxBucketCreateConcurrency = 8;
 constexpr int kMaxBucketDeleteConcurrency = 32;
 
