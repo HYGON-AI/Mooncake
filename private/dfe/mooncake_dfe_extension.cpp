@@ -31,20 +31,21 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include "dfe_run_planner.h"
 #include "storage_ioctl_private.h"
 
 namespace {
 
 // Bound one merged run so a single syscall round trip never pins a large
 // temporary buffer or a long latency.
-constexpr uint64_t kMaxMergedRun = 4ULL * 1024 * 1024;
+constexpr uint64_t kMaxMergedRun = mooncake::dfe::kMaxMergedRun;
 // Upper bound on iovecs per syscall: the kernel caps IOV_MAX at 1024.
-constexpr size_t kMaxIovChunk = 1024;
+constexpr size_t kMaxIovChunk = mooncake::dfe::kMaxIovChunk;
 // Batch boundary applied inside a bucket. Kept private together with the
 // rollover policy that depends on it.
 constexpr uint64_t kBatchAlignment = 512ULL * 1024;
 // Smallest alignment the direct-I/O bounce path relies on.
-constexpr size_t kDirectAlignment = 4096;
+constexpr size_t kDirectAlignment = mooncake::dfe::kDirectAlignment;
 
 // Unified DFS buffer admission policy. Kept private: the protection depth, the
 // prefetch cap and the high-usage watermark are the tuning this extension
@@ -290,18 +291,74 @@ class WorkerPool {
     bool synchronous_fallback_ = false;
 };
 
+// Bytes one run carries for one caller request. A request normally lands in a
+// single run, but a run that would cross the merge cap is cut at the batch
+// boundary and its tail continues in the next run, so a request can own several
+// contributions. Outcome reporting needs the byte count to prove that a request
+// was transferred in full before it may be reported successful.
+struct Contribution {
+    size_t position = 0;
+    uint64_t bytes = 0;
+};
+
 struct Run {
     int64_t fd = -1;
     uint64_t offset = 0;
     bool direct = false;
     uint64_t total = 0;
     std::vector<iovec> iovs;
-    std::vector<size_t> request_indices;
+    std::vector<Contribution> contributions;
 };
 
 uint64_t AlignUp(uint64_t value, uint64_t alignment) {
     const uint64_t remainder = value % alignment;
     return remainder == 0 ? value : value + (alignment - remainder);
+}
+
+// Largest multiple of `alignment` that still fits the merge cap, and the cut
+// point that ends a run on a batch boundary, both live in dfe_run_planner.h
+// together with their standalone test.
+using mooncake::dfe::CutToBoundary;
+using mooncake::dfe::RunCapacity;
+using mooncake::dfe::UsableAlignment;
+
+// One positional transfer whose front is being consumed into runs. A cut may
+// land in the middle of an iovec, so the window tracks how far into the current
+// one the next run starts.
+struct IovWindow {
+    const mooncake_ext_iovec* iovs = nullptr;
+    uint64_t count = 0;
+    uint64_t offset = 0;
+    uint64_t remaining = 0;
+    size_t index = 0;
+    uint64_t consumed = 0;
+};
+
+// Move up to `bytes` off the front of `window` into `out`, advancing it. The
+// caller never asks for more than `window.remaining`, so a short result means
+// the window ran out. Returns the bytes actually moved.
+uint64_t TakeFront(IovWindow& window, uint64_t bytes, std::vector<iovec>& out) {
+    const uint64_t take = std::min(bytes, window.remaining);
+    uint64_t left = take;
+    while (left > 0 && window.index < window.count) {
+        const auto& iov = window.iovs[window.index];
+        const uint64_t available = iov.length - window.consumed;
+        const uint64_t step = std::min(left, available);
+        if (step > 0) {
+            out.push_back({static_cast<char*>(iov.base) + window.consumed,
+                           static_cast<size_t>(step)});
+            window.consumed += step;
+            left -= step;
+        }
+        if (window.consumed == iov.length) {
+            ++window.index;
+            window.consumed = 0;
+        }
+    }
+    const uint64_t moved = take - left;
+    window.offset += moved;
+    window.remaining -= moved;
+    return moved;
 }
 
 // Positional read/write that walks the iov chain and handles short transfers.
@@ -467,40 +524,90 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
         return requests[a].offset < requests[b].offset;
     });
 
+    const bool write = requests[0].op == MOONCAKE_EXT_IO_WRITE;
+    // Only the write path cuts a run at the batch boundary. Read merging keeps
+    // its existing semantics, and a zero alignment (the operator set
+    // MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT=0) restores the pre-change merge
+    // byte for byte. A boundary that is not a multiple of the direct-I/O block
+    // size cannot cut either: the direct path rejects an unaligned run, so such
+    // a configuration keeps the whole-run merge instead of producing runs it
+    // would then refuse to issue.
+    const uint64_t raw_alignment = write ? BatchAlignment() : 0;
+    const uint64_t alignment = UsableAlignment(raw_alignment);
+
     std::vector<Run> runs;
     runs.reserve(request_count);
     for (size_t position : order) {
         const auto& request = requests[position];
-        Run run;
-        run.fd = request.fd;
-        run.offset = request.offset;
-        run.direct = request.direct_io != 0;
-        run.total = request.total_size;
-        run.iovs.reserve(request.iovec_count);
-        for (uint64_t i = 0; i < request.iovec_count; ++i) {
-            run.iovs.push_back({request.iovecs[i].base,
-                                static_cast<size_t>(request.iovecs[i].length)});
+        IovWindow window{request.iovecs, request.iovec_count, request.offset,
+                         request.total_size};
+        while (window.remaining > 0) {
+            const bool mergeable_here =
+                (write || MergingAllowed()) && request.mergeable != 0;
+            if (mergeable_here && !runs.empty()) {
+                Run& previous = runs.back();
+                const bool contiguous =
+                    previous.fd == request.fd &&
+                    previous.direct == (request.direct_io != 0) &&
+                    previous.offset + previous.total == window.offset;
+                // PositionalIo issues one syscall per run only while the run
+                // stays within the kernel's iovec limit. A run that grew past
+                // it would be re-chunked there on boundaries this planner never
+                // sees, so stop merging before that point instead.
+                const bool iov_count_fits =
+                    request.iovec_count <=
+                    kMaxIovChunk -
+                        std::min(previous.iovs.size(), kMaxIovChunk);
+                if (contiguous && previous.total < kMaxMergedRun &&
+                    iov_count_fits) {
+                    const uint64_t room = kMaxMergedRun - previous.total;
+                    const uint64_t end = previous.offset + previous.total;
+                    uint64_t take = 0;
+                    if (window.remaining <= room) {
+                        take = window.remaining;
+                    } else {
+                        // The request no longer fits whole. Take only up to the
+                        // last batch boundary inside the cap so this run ends
+                        // aligned and the request's tail starts on a boundary
+                        // too. Zero means no boundary is reachable without
+                        // crossing the cap, so the request starts a fresh run,
+                        // which is the pre-change behavior.
+                        take = CutToBoundary(end, room, alignment);
+                        if (take > window.remaining) take = window.remaining;
+                    }
+                    if (take > 0) {
+                        const uint64_t moved =
+                            TakeFront(window, take, previous.iovs);
+                        // The request can declare more bytes than its iovecs
+                        // cover. The window is then exhausted while bytes
+                        // remain, and continuing would spin forever because
+                        // neither the run nor the window advances. Stop here:
+                        // the request's tally stays short of its length and is
+                        // reported as a failure instead of hanging the caller.
+                        if (moved == 0) break;
+                        previous.total += moved;
+                        previous.contributions.push_back({position, moved});
+                        continue;
+                    }
+                }
+            }
+            // A new run is capped too, so a single object larger than the merge
+            // cap becomes several cap-sized runs instead of one huge transfer.
+            // Reads keep their previous uncapped single-request run.
+            Run run;
+            run.fd = request.fd;
+            run.offset = window.offset;
+            run.direct = request.direct_io != 0;
+            const uint64_t limit =
+                write ? std::min(window.remaining, RunCapacity(alignment))
+                      : window.remaining;
+            const uint64_t moved = TakeFront(window, limit, run.iovs);
+            if (moved == 0) break;  // defensive: never spin on a stalled window
+            run.total = moved;
+            run.contributions.push_back({position, moved});
+            runs.push_back(std::move(run));
         }
-        run.request_indices.push_back(position);
-
-        const bool can_merge =
-            (request.op == MOONCAKE_EXT_IO_WRITE || MergingAllowed()) &&
-            request.mergeable != 0 && !runs.empty() &&
-            runs.back().fd == run.fd && runs.back().direct == run.direct &&
-            runs.back().offset + runs.back().total == run.offset &&
-            runs.back().total + run.total <= kMaxMergedRun;
-        if (can_merge) {
-            auto& previous = runs.back();
-            previous.total += run.total;
-            previous.iovs.insert(previous.iovs.end(), run.iovs.begin(),
-                                 run.iovs.end());
-            previous.request_indices.push_back(position);
-            continue;
-        }
-        runs.push_back(std::move(run));
     }
-
-    const bool write = requests[0].op == MOONCAKE_EXT_IO_WRITE;
     // Start from the failure state: a run whose job never executes (or throws)
     // must never be reported as successful.
     std::vector<int> run_status(runs.size(), MOONCAKE_EXT_STATUS_IO_ERROR);
@@ -560,15 +667,47 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
         WorkerPool::Instance().Run(std::move(jobs));
     }
 
+    // A request can now span several runs, so its outcome is the sum of its
+    // contributions and any single failing run fails the whole request. The
+    // first failure wins: a later run succeeding must not overwrite it, which
+    // would report a half-written object as complete and let the caller commit
+    // it. A request whose contributions total less than its length also fails
+    // here, which keeps a run whose job never executed from being read as
+    // success.
+    struct Tally {
+        uint64_t ok_bytes = 0;
+        bool failed = false;
+        int status = MOONCAKE_EXT_STATUS_OK;
+        int error_code = 0;
+    };
+    std::vector<Tally> tallies(request_count);
     for (size_t i = 0; i < runs.size(); ++i) {
-        for (size_t position : runs[i].request_indices) {
-            results[position].status = run_status[i];
-            results[position].error_code =
-                run_status[i] == MOONCAKE_EXT_STATUS_OK ? 0 : run_errno[i];
-            results[position].bytes_done =
-                run_status[i] == MOONCAKE_EXT_STATUS_OK
-                    ? requests[position].total_size
-                    : 0;
+        const bool ok = run_status[i] == MOONCAKE_EXT_STATUS_OK;
+        for (const auto& contribution : runs[i].contributions) {
+            Tally& tally = tallies[contribution.position];
+            if (ok) {
+                tally.ok_bytes += contribution.bytes;
+            } else if (!tally.failed) {
+                tally.failed = true;
+                tally.status = run_status[i];
+                tally.error_code = run_errno[i];
+            }
+        }
+    }
+    for (size_t i = 0; i < request_count; ++i) {
+        const Tally& tally = tallies[i];
+        if (tally.failed) {
+            results[i].status = tally.status;
+            results[i].error_code = tally.error_code;
+            results[i].bytes_done = 0;
+        } else if (tally.ok_bytes == requests[i].total_size) {
+            results[i].status = MOONCAKE_EXT_STATUS_OK;
+            results[i].error_code = 0;
+            results[i].bytes_done = requests[i].total_size;
+        } else {
+            results[i].status = MOONCAKE_EXT_STATUS_IO_ERROR;
+            results[i].error_code = 0;
+            results[i].bytes_done = 0;
         }
     }
     return MOONCAKE_EXT_STATUS_OK;
