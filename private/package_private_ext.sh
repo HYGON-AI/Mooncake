@@ -55,6 +55,9 @@ cmake -S "${PRIVATE_ROOT}" -B "${BUILD_DIR}" \
     -DMOONCAKE_ENABLE_AHE="${ENABLE_AHE}" \
     -DMOONCAKE_PRIVATE_EXT_INSTALL_DIR="${OUT_DIR}"
 cmake --build "${BUILD_DIR}" --config Release -j "${JOBS}"
+if [ "${ENABLE_DFE}" = "ON" ]; then
+    ctest --test-dir "${BUILD_DIR}" --build-config Release --output-on-failure
+fi
 cmake --install "${BUILD_DIR}"
 
 echo "==> Verifying install layout in ${OUT_DIR}"

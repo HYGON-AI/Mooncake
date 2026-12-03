@@ -27,4 +27,11 @@ if(MOONCAKE_ENABLE_DFE_TEST)
     target_include_directories(dfe_run_planner_test PRIVATE
                                "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME dfe_run_planner_test COMMAND dfe_run_planner_test)
+
+    add_executable(dfe_io_batch_test dfe_io_batch_test.cpp)
+    target_include_directories(dfe_io_batch_test PRIVATE
+                               "${MOONCAKE_STORE_INCLUDE_DIR}")
+    target_link_libraries(dfe_io_batch_test PRIVATE "${CMAKE_DL_LIBS}")
+    add_test(NAME dfe_io_batch_test
+             COMMAND dfe_io_batch_test "$<TARGET_FILE:mooncake_dfe>")
 endif()

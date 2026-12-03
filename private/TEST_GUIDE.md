@@ -48,10 +48,13 @@ export MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT=524288
 - 环境变量在每个进程内首次使用时解析并缓存，运行中修改环境变量不会影响
   已启动的进程，修改后需要重启对应进程；
 - 未设置时两侧都使用默认值 `524288`（512 KiB）；
-- 设置为 `0` 时表示关闭批次对齐。要完整恢复紧凑布局，master 和所有
-  client 都必须设置为 `0`，不能只修改 master；
-- master 与 client 使用不同的非零值时，功能仍可能正常，但写入切分边界
-  与 bucket 放置边界不一致，无法保证预期的对齐收益。
+- 设置为 `0` 时，master 关闭 bucket placement 的批次边界，client 关闭
+  写入 run 的边界切分，但 client 仍保留 4 MiB 的单 run 上限；`0` 不是完整
+  恢复旧版 I/O 行为的开关。若要恢复紧凑 bucket 布局，master 设置为 `0` 即可；
+  若要同时关闭 client 的边界切分，则 client 也设置为 `0`；
+- master 与 client 使用不同的非零值时，功能仍然正确，但写入切分边界
+  与 bucket 放置边界不一致，可能损失预期的对齐收益。bucket 物理布局只由
+  master 的配置决定；
 
 > 私有库**自身不打任何日志**（避免泄露）。效果通过"加载状态日志 + 行为差异 +
 > 性能"三类证据判断。
@@ -83,6 +86,23 @@ RESULT: PASS
 | `ABI 握手返回 2` | 私有 .so 与公有 ABI 头/版本不一致（INVALID_ARGUMENT） | 重编私有库 |
 | `加载失败 ... galaxyhip` | 目标机缺 DTK | 检查 `/opt/dtk/hip/lib`、`LD_LIBRARY_PATH` |
 | `RESULT: FAIL` | 按上方逐项修复 | — |
+
+---
+
+## 1.1 私有 DFE 自测
+
+`package_private_ext.sh` 在构建 DFE 后会自动运行两个私有测试：
+
+- `dfe_run_planner_test`：覆盖 4 MiB 上限、绝对 batch boundary、跨 run
+  字节归属、读侧 iovec 合并和异常输入终止；
+- `dfe_io_batch_test`：通过真实 DFE ABI 和临时文件验证多 iovec 写入跨越
+  run 切分，以及超过 1024 个 iovec 的读侧内部分块。
+
+手动运行：
+
+```bash
+ctest --test-dir private/build --output-on-failure
+```
 
 ---
 

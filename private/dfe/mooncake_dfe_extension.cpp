@@ -37,16 +37,16 @@
 
 namespace {
 
-// Bound one merged run so a single syscall round trip never pins a large
-// temporary buffer or a long latency.
-constexpr uint64_t kMaxMergedRun = mooncake::dfe::kMaxMergedRun;
-// Upper bound on iovecs per syscall: the kernel caps IOV_MAX at 1024.
-constexpr size_t kMaxIovChunk = mooncake::dfe::kMaxIovChunk;
+using mooncake::dfe::kDirectAlignment;
+constexpr size_t kMaxIovChunk =
+    static_cast<size_t>(mooncake::dfe::kMaxIovChunk);
+using mooncake::dfe::kMaxMergedRun;
+using mooncake::dfe::RunCapacity;
+using mooncake::dfe::CutToBoundary;
+using mooncake::dfe::UsableAlignment;
 // Batch boundary applied inside a bucket. Kept private together with the
 // rollover policy that depends on it.
 constexpr uint64_t kBatchAlignment = 512ULL * 1024;
-// Smallest alignment the direct-I/O bounce path relies on.
-constexpr size_t kDirectAlignment = mooncake::dfe::kDirectAlignment;
 
 // Unified DFS buffer admission policy. Kept private: the protection depth, the
 // prefetch cap and the high-usage watermark are the tuning this extension
@@ -526,18 +526,18 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
     });
 
     const bool write = requests[0].op == MOONCAKE_EXT_IO_WRITE;
-    // Only the write path cuts a run at the batch boundary. Read merging keeps
-    // its existing semantics, and a zero alignment (the operator set
-    // MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT=0) restores the pre-change merge
-    // byte for byte. A boundary that is not a multiple of the direct-I/O block
-    // size cannot cut either: the direct path rejects an unaligned run, so such
-    // a configuration keeps the whole-run merge instead of producing runs it
-    // would then refuse to issue.
     const uint64_t raw_alignment = write ? BatchAlignment() : 0;
     const uint64_t alignment = UsableAlignment(raw_alignment);
 
+    struct Tally {
+        uint64_t ok_bytes = 0;
+        bool failed = false;
+        int status = MOONCAKE_EXT_STATUS_OK;
+        int error_code = 0;
+    };
     std::vector<Run> runs;
     runs.reserve(request_count);
+    std::vector<Tally> tallies(request_count);
     for (size_t position : order) {
         const auto& request = requests[position];
         IovWindow window{request.iovecs, request.iovec_count, request.offset,
@@ -556,9 +556,10 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
                 // it would be re-chunked there on boundaries this planner never
                 // sees, so stop merging before that point instead.
                 const bool iov_count_fits =
+                    !write ||
                     request.iovec_count <=
-                    kMaxIovChunk -
-                        std::min(previous.iovs.size(), kMaxIovChunk);
+                        kMaxIovChunk -
+                            std::min(previous.iovs.size(), kMaxIovChunk);
                 if (contiguous && previous.total < kMaxMergedRun &&
                     iov_count_fits) {
                     const uint64_t room = kMaxMergedRun - previous.total;
@@ -572,9 +573,9 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
                         // aligned and the request's tail starts on a boundary
                         // too. Zero means no boundary is reachable without
                         // crossing the cap, so the request starts a fresh run,
-                        // which is the pre-change behavior.
+                        // which keeps the existing whole-request merge
+                        // behavior until the intentional 4 MiB cap.
                         take = CutToBoundary(end, room, alignment);
-                        if (take > window.remaining) take = window.remaining;
                     }
                     if (take > 0) {
                         const uint64_t moved =
@@ -599,9 +600,14 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
             run.fd = request.fd;
             run.offset = window.offset;
             run.direct = request.direct_io != 0;
-            const uint64_t limit =
-                write ? std::min(window.remaining, RunCapacity(alignment))
-                      : window.remaining;
+            const uint64_t capacity =
+                write ? RunCapacity(alignment) : window.remaining;
+            uint64_t limit = std::min(window.remaining, capacity);
+            if (write && alignment != 0) {
+                const uint64_t to_boundary =
+                    CutToBoundary(window.offset, capacity, alignment);
+                if (to_boundary != 0) limit = std::min(limit, to_boundary);
+            }
             const uint64_t moved = TakeFront(window, limit, run.iovs);
             if (moved == 0) break;  // defensive: never spin on a stalled window
             run.total = moved;
@@ -675,13 +681,6 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
     // it. A request whose contributions total less than its length also fails
     // here, which keeps a run whose job never executed from being read as
     // success.
-    struct Tally {
-        uint64_t ok_bytes = 0;
-        bool failed = false;
-        int status = MOONCAKE_EXT_STATUS_OK;
-        int error_code = 0;
-    };
-    std::vector<Tally> tallies(request_count);
     for (size_t i = 0; i < runs.size(); ++i) {
         const bool ok = run_status[i] == MOONCAKE_EXT_STATUS_OK;
         for (const auto& contribution : runs[i].contributions) {
@@ -746,7 +745,7 @@ int AlignBatchOffset(void*, uint64_t append_offset, uint64_t capacity,
                    : 0;
     };
     if (alignment == 0) {
-        // Zero explicitly keeps the baseline compact layout, with no hint.
+        // Zero explicitly keeps the compact bucket placement hint disabled.
         *out_offset = append_offset;
         *out_alignment = 0;
         *fits = compact_fits();
