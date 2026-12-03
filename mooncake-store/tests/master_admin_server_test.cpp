@@ -93,6 +93,8 @@ class DfsAdminEnvironment {
         std::filesystem::remove_all(root_, ec);
     }
 
+    const std::filesystem::path& root() const { return root_; }
+
    private:
     void Set(const std::string& key, const std::string& value) {
         const char* previous = ::getenv(key.c_str());
@@ -1994,6 +1996,50 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     EXPECT_NE(resp.body.find(endpoint), std::string::npos);
     // Backward compat: a disk-only key still reports an (empty) values array.
     EXPECT_NE(resp.body.find("\"values\":[]"), std::string::npos);
+
+    admin.Stop();
+}
+
+TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsDfsReplicaFilePath) {
+    DfsAdminEnvironment dfs_env(true);
+    WrappedMasterServiceConfig svc_config;
+    svc_config.default_kv_lease_ttl = 5000;
+    svc_config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(svc_config);
+
+    UUID client_id = generate_uuid();
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "dfs_admin_segment";
+    segment.base = 0x700000000;
+    segment.size = 8 * 1024 * 1024;
+    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+
+    const std::string key = "dfs_query_key";
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.dfs_replica_num = 1;
+    ASSERT_TRUE(service->PutStart(client_id, key, 1024, config).has_value());
+    ASSERT_TRUE(
+        service
+            ->PutEnd(client_id, ObjectMeta{key, std::nullopt}, ReplicaType::ALL)
+            .has_value());
+
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto resp = HttpGet(port, "/batch_query_keys?keys=" + key);
+    EXPECT_EQ(resp.http_status, 200);
+    const std::string expected_path =
+        (dfs_env.root() / "dfs_shard_00.data").string();
+    EXPECT_NE(resp.body.find("\"success\":true"), std::string::npos);
+    EXPECT_NE(resp.body.find("dfs_values"), std::string::npos);
+    EXPECT_NE(resp.body.find("\"file_path\":\"" + expected_path + "\""),
+              std::string::npos);
 
     admin.Stop();
 }

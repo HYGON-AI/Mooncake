@@ -147,12 +147,14 @@ bool SameReplicaForSessionCache(const Replica::Descriptor &lhs,
     if (lhs.is_dfs_replica() && rhs.is_dfs_replica()) {
         const auto &left = lhs.get_dfs_descriptor();
         const auto &right = rhs.get_dfs_descriptor();
-        return left.file_path == right.file_path &&
-               left.offset == right.offset &&
+        return left.offset == right.offset &&
                left.object_size == right.object_size &&
                left.aligned_size == right.aligned_size &&
                left.shard_idx == right.shard_idx &&
-               left.MasterEpoch() == right.MasterEpoch();
+               left.MasterEpoch() == right.MasterEpoch() &&
+               (left.AllocationGeneration() == 0 ||
+                right.AllocationGeneration() == 0 ||
+                left.AllocationGeneration() == right.AllocationGeneration());
     }
     return false;
 }

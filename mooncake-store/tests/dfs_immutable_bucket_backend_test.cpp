@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ylt/struct_pack.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -103,6 +104,18 @@ struct LegacyMetadataPayload {
     struct_pack::compatible<ObjectDataType, 1> data_type;
     struct_pack::compatible<bool, 1> hard_pinned;
 };
+struct LegacyGetReplicaListResponse {
+    std::vector<LegacyReplicaDescriptor> replicas;
+    uint64_t lease_ttl_ms{0};
+    std::optional<uint64_t> object_checksum;
+};
+struct LegacyStandbyObjectMetadata {
+    UUID client_id{0, 0};
+    uint64_t size{0};
+    std::vector<LegacyReplicaDescriptor> replicas;
+    std::string group_id;
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+};
 
 // The checksum-and-affinity-era layout of the payload: object_checksum is v3
 // and residency_affinity_id is v4, exactly as MetadataPayload has them today,
@@ -133,6 +146,50 @@ struct ChecksumMetadataPayload {
     struct_pack::compatible<uint64_t, 3> object_checksum;
     struct_pack::compatible<std::string, 4> residency_affinity_id;
 };
+struct ChecksumGetReplicaListResponse {
+    std::vector<ChecksumReplicaDescriptor> replicas;
+    uint64_t lease_ttl_ms{0};
+    std::optional<uint64_t> object_checksum;
+    struct_pack::compatible<std::string, 1> resolved_tenant_id;
+};
+struct ChecksumStandbyObjectMetadata {
+    UUID client_id{0, 0};
+    uint64_t size{0};
+    std::vector<ChecksumReplicaDescriptor> replicas;
+    std::string group_id;
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    struct_pack::compatible<bool, 1> hard_pinned;
+    struct_pack::compatible<std::string, 2> session_id;
+    struct_pack::compatible<uint64_t, 3> object_checksum;
+    struct_pack::compatible<std::string, 4> residency_affinity_id;
+};
+
+TEST(DfsEpochSerializationTest, WireTypeCodesMatchHistoricalLayouts) {
+    EXPECT_EQ(struct_pack::get_type_code<DistributedFSDescriptor>(),
+              struct_pack::get_type_code<LegacyDfsDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<DistributedFSDescriptor>(),
+              struct_pack::get_type_code<ChecksumDfsDescriptor>());
+
+    EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
+              struct_pack::get_type_code<LegacyReplicaDescriptor>());
+    EXPECT_EQ(struct_pack::get_type_code<Replica::Descriptor>(),
+              struct_pack::get_type_code<ChecksumReplicaDescriptor>());
+
+    EXPECT_EQ(struct_pack::get_type_code<GetReplicaListResponse>(),
+              struct_pack::get_type_code<LegacyGetReplicaListResponse>());
+    EXPECT_EQ(struct_pack::get_type_code<GetReplicaListResponse>(),
+              struct_pack::get_type_code<ChecksumGetReplicaListResponse>());
+
+    EXPECT_EQ(struct_pack::get_type_code<MetadataPayload>(),
+              struct_pack::get_type_code<LegacyMetadataPayload>());
+    EXPECT_EQ(struct_pack::get_type_code<MetadataPayload>(),
+              struct_pack::get_type_code<ChecksumMetadataPayload>());
+
+    EXPECT_EQ(struct_pack::get_type_code<StandbyObjectMetadata>(),
+              struct_pack::get_type_code<LegacyStandbyObjectMetadata>());
+    EXPECT_EQ(struct_pack::get_type_code<StandbyObjectMetadata>(),
+              struct_pack::get_type_code<ChecksumStandbyObjectMetadata>());
+}
 
 // allocation_generation must not share a compatible version with a sibling
 // field of the enclosing payload. struct_pack collects compatible versions
@@ -151,8 +208,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
     ChecksumReplicaDescriptor old_replica;
     old_replica.id = 3;
     old_replica.status = ReplicaStatus::COMPLETE;
-    old_replica.descriptor_variant =
-        ChecksumDfsDescriptor{"/dfs/bucket_1.data", 4096, 4096, 4096, 1, {}};
+    old_replica.descriptor_variant = ChecksumDfsDescriptor{
+        "/dfs/bucket_1.data", 4096, 4096, 4096, 1, {}};
     old.replicas.push_back(old_replica);
 
     auto current = struct_pack::deserialize<MetadataPayload>(
@@ -163,6 +220,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
     EXPECT_EQ(current->session_id.value_or(""), "session-x");
     ASSERT_EQ(current->replicas.size(), 1u);
     ASSERT_TRUE(current->replicas[0].is_dfs_replica());
+    EXPECT_EQ(current->replicas[0].get_dfs_descriptor().file_path,
+              "/dfs/bucket_1.data");
     // The old allocation never had an identity; it must read back as absent,
     // not as some unrelated field's value.
     EXPECT_FALSE(current->replicas[0].get_dfs_descriptor()
@@ -190,6 +249,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
         struct_pack::serialize(*current));
     ASSERT_TRUE(roundtrip.has_value());
     ASSERT_EQ(roundtrip->replicas.size(), 1u);
+    EXPECT_EQ(roundtrip->replicas[0].get_dfs_descriptor().file_path,
+              "/dfs/bucket_1.data");
     EXPECT_EQ(roundtrip->replicas[0].get_dfs_descriptor()
                   .allocation_generation.value_or(0),
               77u);
@@ -221,6 +282,7 @@ TEST(DfsEpochSerializationTest, OldAndNewOplogPayloadsRemainReadable) {
         EXPECT_EQ(current->group_id.value_or(""), "tenant-group");
         if (dfs) {
             auto& descriptor = current->replicas[0].get_dfs_descriptor();
+            EXPECT_EQ(descriptor.file_path, "/dfs/bucket_0.data");
             EXPECT_EQ(descriptor.MasterEpoch(), UUID{});
             descriptor.master_epoch = UUID{9, 10};
         }
@@ -233,10 +295,10 @@ TEST(DfsEpochSerializationTest, OldAndNewOplogPayloadsRemainReadable) {
                   dfs ? 4u : 0u);
         EXPECT_EQ(restored->size, old.size);
         if (dfs) {
-            EXPECT_EQ(std::get<LegacyDfsDescriptor>(
-                          restored->replicas[0].descriptor_variant)
-                          .offset,
-                      8192u);
+            const auto& restored_dfs = std::get<LegacyDfsDescriptor>(
+                restored->replicas[0].descriptor_variant);
+            EXPECT_EQ(restored_dfs.file_path, "/dfs/bucket_0.data");
+            EXPECT_EQ(restored_dfs.offset, 8192u);
         }
     }
 }
@@ -479,6 +541,12 @@ class DfsBucketBackendTest : public ::testing::Test {
         return out;
     }
 
+    std::string BucketDataFile(int64_t bucket_id) const {
+        return tmp_->file(
+            "bucket_" + ImmutableBucketAllocator::FormatBucketId(bucket_id) +
+            ".data");
+    }
+
     std::unique_ptr<BucketTempDir> tmp_;
     DistributedStorageConfig config_;
     std::unique_ptr<ImmutableBucketAllocator> allocator_;
@@ -591,7 +659,8 @@ TEST_F(DfsBucketBackendTest, RangeReadRejectsOverflowAndTruncatedWholeObject) {
     EXPECT_EQ(out, "????");
 
     // The requested prefix still exists; the missing tail must invalidate it.
-    std::filesystem::resize_file(desc.file_path, desc.offset + 8);
+    std::filesystem::resize_file(BucketDataFile(desc.shard_idx),
+                                 desc.offset + 8);
     results = backend_->BatchRead(
         {{key, desc, {{out.data(), out.size()}}, nullptr, 0, true}});
     ASSERT_EQ(results.size(), 1u);
@@ -603,11 +672,12 @@ TEST_F(DfsBucketBackendTest, RangeReadRejectsOverflowAndTruncatedWholeObject) {
 TEST_F(DfsBucketBackendTest, CleanupDropsMissingInactiveBucketWithoutRecreatingIt) {
     const std::string value(4096, 'C');
     auto desc = WriteObject("cleanup_missing", value);
+    const std::string data_path = BucketDataFile(desc.shard_idx);
     auto cleanup = backend_->CleanupStaleBucketFds({});
     ASSERT_TRUE(cleanup.has_value());
     EXPECT_EQ(*cleanup, 0u);  // A path that still exists keeps its handle.
 
-    ASSERT_TRUE(std::filesystem::remove(desc.file_path));
+    ASSERT_TRUE(std::filesystem::remove(data_path));
     cleanup = backend_->CleanupStaleBucketFds({desc.shard_idx});
     ASSERT_TRUE(cleanup.has_value());
     EXPECT_EQ(*cleanup, 0u);  // An active snapshot entry is not a candidate.
@@ -620,17 +690,18 @@ TEST_F(DfsBucketBackendTest, CleanupDropsMissingInactiveBucketWithoutRecreatingI
           {{const_cast<char*>(value.data()), value.size()}}}});
     ASSERT_EQ(writes.size(), 1u);
     EXPECT_FALSE(writes[0].has_value());
-    EXPECT_FALSE(std::filesystem::exists(desc.file_path));
+    EXPECT_FALSE(std::filesystem::exists(data_path));
 }
 
 TEST_F(DfsBucketBackendTest, EpochInvalidationReopensReusedBucketPath) {
     const std::string old_value(4096, 'O');
     const std::string new_value(4096, 'N');
     auto desc = WriteObject("epoch_reuse", old_value);
+    const std::string data_path = BucketDataFile(desc.shard_idx);
     EXPECT_EQ(ReadObject("epoch_reuse", desc), old_value);
-    std::filesystem::rename(desc.file_path, desc.file_path + ".old");
+    std::filesystem::rename(data_path, data_path + ".old");
     {
-        std::ofstream replacement(desc.file_path, std::ios::binary);
+        std::ofstream replacement(data_path, std::ios::binary);
         replacement.seekp(static_cast<std::streamoff>(desc.offset));
         replacement.write(new_value.data(), new_value.size());
         ASSERT_TRUE(replacement.good());
@@ -723,6 +794,7 @@ TEST_F(DfsBucketBackendTest, MasterEpochReopensReusedBucketBeforeReadAndWrite) {
     const std::string old_value(4096, 'O');
     const std::string new_value(4096, 'N');
     auto old_desc = WriteObject(key, old_value);
+    const std::string data_path = BucketDataFile(old_desc.shard_idx);
     UUID current_epoch{1, 1};
     size_t confirmations = 0;
     backend_->SetMasterEpochProvider([&]() -> tl::expected<UUID, ErrorCode> {
@@ -743,9 +815,9 @@ TEST_F(DfsBucketBackendTest, MasterEpochReopensReusedBucketBeforeReadAndWrite) {
     EXPECT_EQ(confirmations, cached_confirmations);
 
     // Both cached handle types still refer to the unlinked old inode.
-    ASSERT_TRUE(std::filesystem::remove(old_desc.file_path));
+    ASSERT_TRUE(std::filesystem::remove(data_path));
     {
-        std::ofstream replacement(old_desc.file_path, std::ios::binary);
+        std::ofstream replacement(data_path, std::ios::binary);
         replacement.seekp(static_cast<std::streamoff>(kBucketCapacity - 1));
         replacement.put('\0');
         ASSERT_TRUE(replacement.good());
@@ -756,7 +828,7 @@ TEST_F(DfsBucketBackendTest, MasterEpochReopensReusedBucketBeforeReadAndWrite) {
     ASSERT_TRUE(write(new_desc, new_value)[0]);
     EXPECT_EQ(ReadObject(key, new_desc), new_value);
 
-    std::ifstream disk(new_desc.file_path, std::ios::binary);
+    std::ifstream disk(data_path, std::ios::binary);
     disk.seekg(static_cast<std::streamoff>(new_desc.offset));
     std::string on_disk(new_value.size(), '\0');
     disk.read(on_disk.data(), on_disk.size());
@@ -781,15 +853,16 @@ TEST_F(DfsBucketBackendTest, OldEpochCannotFirstOpenRecreatedBucket) {
     const std::string old_value(4096, 'O');
     const std::string new_value(4096, 'N');
     auto old_desc = WriteObject(key, old_value);
+    const std::string data_path = BucketDataFile(old_desc.shard_idx);
     UUID current_epoch{2, 1};
     backend_->SetMasterEpochProvider(
         [&]() -> tl::expected<UUID, ErrorCode> { return current_epoch; });
     old_desc.master_epoch = current_epoch;
     EXPECT_EQ(ReadObject(key, old_desc), old_value);
     ASSERT_TRUE(backend_->InvalidateAllBucketFds());
-    ASSERT_TRUE(std::filesystem::remove(old_desc.file_path));
+    ASSERT_TRUE(std::filesystem::remove(data_path));
     {
-        std::ofstream replacement(old_desc.file_path, std::ios::binary);
+        std::ofstream replacement(data_path, std::ios::binary);
         replacement.seekp(static_cast<std::streamoff>(old_desc.offset));
         replacement.write(new_value.data(), new_value.size());
         ASSERT_TRUE(replacement.good());
@@ -972,7 +1045,7 @@ TEST_F(DfsBucketBackendTest, WrittenEntryContainsOnlyObjectAndPadding) {
 
     const uint64_t entry_start = desc.offset;
     EXPECT_EQ(entry_start % kAlignment, 0u);
-    const int fd = ::open(desc.file_path.c_str(), O_RDONLY);
+    const int fd = ::open(BucketDataFile(desc.shard_idx).c_str(), O_RDONLY);
     ASSERT_GE(fd, 0);
     std::vector<char> buffer(desc.aligned_size, '\0');
     ASSERT_EQ(::pread(fd, buffer.data(), buffer.size(),
@@ -1160,39 +1233,30 @@ TEST_F(DfsBucketBackendTest, LargeBucketIdIsAddressable) {
     EXPECT_EQ(out, value);
 }
 
-TEST_F(DfsBucketBackendTest, RejectsDescriptorOutsideDfsRoot) {
-    const std::string key = "escape_key";
+TEST_F(DfsBucketBackendTest, RejectsInvalidAndMissingBucketId) {
+    const std::string key = "bad_bucket_id";
     const std::string value(100, 'E');
     auto desc = WriteObject(key, value);
 
-    // A descriptor pointing outside the configured root must be refused before
-    // any file is opened, even if it names a plausible bucket file.
-    auto escaped = desc;
-    escaped.file_path = tmp_->path() + "/../bucket_" +
-                        ImmutableBucketAllocator::FormatBucketId(0) + ".data";
+    auto negative_id = desc;
+    negative_id.shard_idx = -1;
     std::string out(value.size(), '\0');
     std::vector<Slice> slices{{out.data(), out.size()}};
-    auto results = backend_->BatchRead({{key, escaped, slices}});
-    ASSERT_EQ(results.size(), 1u);
-    ASSERT_FALSE(results[0].has_value());
-    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
-}
+    auto negative_results = backend_->BatchRead({{key, negative_id, slices}});
+    ASSERT_EQ(negative_results.size(), 1u);
+    ASSERT_FALSE(negative_results[0].has_value());
+    EXPECT_EQ(negative_results[0].error(), ErrorCode::INVALID_PARAMS);
 
-TEST_F(DfsBucketBackendTest, RejectsMismatchedBucketFileName) {
-    const std::string key = "mismatch_key";
-    const std::string value(100, 'M');
-    auto desc = WriteObject(key, value);
-
-    // The path must name the bucket the descriptor claims.
-    auto wrong_name = desc;
-    wrong_name.file_path = tmp_->file(
-        "bucket_" + ImmutableBucketAllocator::FormatBucketId(99) + ".data");
-    std::string out(value.size(), '\0');
-    std::vector<Slice> slices{{out.data(), out.size()}};
-    auto results = backend_->BatchRead({{key, wrong_name, slices}});
-    ASSERT_EQ(results.size(), 1u);
-    ASSERT_FALSE(results[0].has_value());
-    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
+    // A bucket id whose data file does not exist must fail without creating it.
+    auto missing_id = desc;
+    missing_id.shard_idx = 99;
+    const std::string missing_path = BucketDataFile(missing_id.shard_idx);
+    ASSERT_FALSE(std::filesystem::exists(missing_path));
+    auto missing_results = backend_->BatchRead({{key, missing_id, slices}});
+    ASSERT_EQ(missing_results.size(), 1u);
+    ASSERT_FALSE(missing_results[0].has_value());
+    EXPECT_EQ(missing_results[0].error(), ErrorCode::FILE_NOT_FOUND);
+    EXPECT_FALSE(std::filesystem::exists(missing_path));
 }
 
 TEST_F(DfsBucketBackendTest, RejectsInconsistentDescriptors) {
@@ -1347,7 +1411,6 @@ TEST_F(DfsBucketBackendTest, UninitializedBackendFailsEveryRequest) {
     // Deliberately not Init()ed.
 
     DistributedFSDescriptor desc;
-    desc.file_path = tmp_->file("bucket_000000.data");
     desc.offset = 12;
     desc.object_size = 4;
     desc.aligned_size = kAlignment;
@@ -1633,8 +1696,7 @@ TEST(DistributedStorageBackendRootTest,
     ASSERT_FALSE(write_probe.has_value());
     EXPECT_EQ(write_probe.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
-    DistributedFSDescriptor descriptor{
-        root + "/bucket_000000.data", 0, 4, kAlignment, 0};
+    DistributedFSDescriptor descriptor{{}, 0, 4, kAlignment, 0};
     std::string value = "data";
     auto write_results = backend.BatchWrite(
         {{"marker_gate", descriptor, {{value.data(), value.size()}}}});
@@ -1656,7 +1718,11 @@ TEST(DistributedStorageBackendRootTest,
     ASSERT_TRUE(backend.ProbeWrite().has_value());
     ASSERT_TRUE(backend.ProbeRead().has_value());
     // The master allocator must create the bucket before a client can write it.
-    std::ofstream(descriptor.file_path, std::ios::binary).close();
+    const std::string bucket_path =
+        root + "/bucket_" +
+        ImmutableBucketAllocator::FormatBucketId(descriptor.shard_idx) +
+        ".data";
+    std::ofstream(bucket_path, std::ios::binary).close();
     write_results = backend.BatchWrite(
         {{"marker_gate", descriptor, {{value.data(), value.size()}}}});
     ASSERT_EQ(write_results.size(), 1u);

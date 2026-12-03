@@ -41,6 +41,7 @@
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #include "storage/distributed/dfs_filesystem.h"
+#include "storage/distributed/shard_allocator.h"
 #include "nof/dma_buffer_allocator.h"
 #include "nof/nvmeof_initiator.h"
 #include "tenant_id.h"
@@ -476,7 +477,10 @@ TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
     EXPECT_EQ(first, source.substr(127, first.size()));
     EXPECT_EQ(second, source.substr(2048, second.size()));
 
-    std::filesystem::resize_file(dfs_descriptor.file_path,
+    const std::string shard_path =
+        ssd_path_ + "/dfs_shard_" +
+        ShardAllocator::FormatShardIdx(dfs_descriptor.shard_idx, 0) + ".data";
+    std::filesystem::resize_file(shard_path,
                                  dfs_descriptor.offset + kObjectSize / 2);
     results = py_client_->batch_get_into_multi_buffer_ranges(
         {key}, {{first.data()}}, {{first.size()}}, {{0}});

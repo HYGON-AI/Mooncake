@@ -869,6 +869,7 @@ class MasterService {
         -> tl::expected<DfsBucketSnapshotResponse, ErrorCode>;
 
     UUID GetDfsMasterEpoch() const;
+    std::string ResolveDfsFilePath(int shard_idx) const;
 
     /**
      * @brief Client polls whether master has requested a full SSD clear
@@ -1428,7 +1429,7 @@ class MasterService {
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        ObjectMetadata& metadata, const std::string& key,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr);
 
@@ -1543,10 +1544,12 @@ class MasterService {
         const std::function<bool(const std::string& key)>& matches_key);
     static void ApplySoftPinMetricDelta(int metric_delta);
     void ApplySoftPinEvaluation(
-        const ObjectMetadata& metadata,
+        const ObjectMetadata& metadata, const std::string& key,
+        const TenantId& tenant_id,
         const ObjectMetadata::SoftPinEvaluation& result) const;
     bool IsSoftPinActive(
-        const ObjectMetadata& metadata,
+        const ObjectMetadata& metadata, const std::string& key,
+        const TenantId& tenant_id,
         const std::chrono::system_clock::time_point& now) const;
     void CleanupExpiredSoftPins(
         const std::chrono::system_clock::time_point& now);
@@ -1807,7 +1810,8 @@ class MasterService {
         }
     }
     void CancelPromotionTaskForRemovedReplicas(
-        ObjectMetadata& metadata, route::ObjectState& state,
+        ObjectMetadata& metadata, const std::string& key,
+        const TenantId& tenant_id, route::ObjectState& state,
         const std::vector<ReplicaID>& removed_replica_ids)
         NO_THREAD_SAFETY_ANALYSIS;
 
@@ -1822,9 +1826,9 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
-    const double eviction_ratio_;                 // in range [0.0, 1.0]
-    const double eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
-    const double nof_eviction_ratio_;             // in range [0.0, 1.0]
+    const double eviction_ratio_;                     // in range [0.0, 1.0]
+    const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
+    const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
@@ -2317,6 +2321,17 @@ class MasterService {
     std::function<void()> dfs_batch_reservation_hook_;
     // Test boundary after per-key validation, before logical bucket commit.
     std::function<void()> dfs_bucket_after_validation_hook_;
+    // Per-eviction-round lease tracker for non-grouped keys across the
+    // validation -> deadline-aggregation window. Each concurrent bucket
+    // eviction registers its own scope so rounds never clobber one another.
+    struct DfsEvictionLeaseScope {
+        TenantId tenant_id;
+        std::unordered_map<std::string, std::chrono::system_clock::time_point>
+            deadlines;
+    };
+    std::atomic<uint32_t> dfs_eviction_active_scope_count_{0};
+    std::mutex dfs_eviction_lease_mutex_;
+    std::vector<DfsEvictionLeaseScope*> dfs_eviction_active_scopes_;
     // Test-only fault injection for the root stat call. A non-zero value is
     // treated as the errno from a failed stat; zero uses the real filesystem.
     std::atomic<int> dfs_root_stat_error_for_testing_{0};

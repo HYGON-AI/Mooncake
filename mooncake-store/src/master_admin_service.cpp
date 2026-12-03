@@ -1399,12 +1399,9 @@ void MasterAdminServer::HandleBatchQueryKeys(
                         item.dfs_values = std::vector<HttpDfsReplicaInfo>{};
                     }
                     auto& d = replica.get_dfs_descriptor();
-                    item.dfs_values->emplace_back(
-                        HttpDfsReplicaInfo{d.file_path,
-                                           d.offset,
-                                           d.object_size,
-                                           d.aligned_size,
-                                           d.shard_idx});
+                    item.dfs_values->emplace_back(HttpDfsReplicaInfo{
+                        d.file_path, d.offset, d.object_size, d.aligned_size,
+                        d.shard_idx});
                 }
             }
             payload.data.emplace(keys[i], std::move(item));

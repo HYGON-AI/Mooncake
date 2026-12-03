@@ -95,12 +95,6 @@ class DistributedStorageBackend
                    ? std::numeric_limits<uint64_t>::max()
                    : distributed_config_.batch_get_max_inflight_bytes;
     }
-
-    // Set the master's path namespace before publishing the backend for I/O.
-    void SetDescriptorRootDir(const std::string& root_dir) {
-        descriptor_root_dir_ = root_dir;
-    }
-
     bool UsesKvcs() const {
         return UsesObjectStorage() && distributed_config_.UsesKvcs();
     }
@@ -211,6 +205,7 @@ class DistributedStorageBackend
     };
     struct DfsIoOp;
 
+    tl::expected<std::string, ErrorCode> ResolveShardFilePath(int shard_idx);
     tl::expected<ShardFile*, ErrorCode> GetOrOpenShard(
         const DistributedFSDescriptor& descriptor, bool write);
     // Validates that file_path is a shard file of the expected capacity located
@@ -368,7 +363,6 @@ class DistributedStorageBackend
     std::shared_ptr<const DfsRootBinding> root_binding_;
     std::function<tl::expected<std::string, ErrorCode>()> root_identity_provider_;
     std::string root_dir_;
-    std::string descriptor_root_dir_;
     std::string health_probe_path_prefix_;
     std::string active_health_probe_path_;
     uint64_t health_probe_generation_{0};
