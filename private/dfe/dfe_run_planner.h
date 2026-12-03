@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace mooncake {
@@ -21,8 +22,8 @@ namespace dfe {
 // temporary buffer or a long latency.
 inline constexpr uint64_t kMaxMergedRun = 4ULL * 1024 * 1024;
 // Upper bound on iovecs per syscall: the kernel caps IOV_MAX at 1024.
-inline constexpr uint64_t kMaxIovChunk = 1024;
-// Smallest alignment the direct-I/O bounce path relies on.
+inline constexpr size_t kMaxIovChunk = 1024;
+// Alignment used by the direct-I/O bounce path.
 inline constexpr uint64_t kDirectAlignment = 4096;
 
 // Largest multiple of `alignment` that still fits the merge cap. An alignment
@@ -30,8 +31,7 @@ inline constexpr uint64_t kDirectAlignment = 4096;
 // a run can always make progress.
 inline uint64_t RunCapacity(uint64_t alignment) {
     if (alignment == 0 || alignment > kMaxMergedRun) return kMaxMergedRun;
-    const uint64_t aligned = kMaxMergedRun - (kMaxMergedRun % alignment);
-    return aligned == 0 ? kMaxMergedRun : aligned;
+    return kMaxMergedRun - (kMaxMergedRun % alignment);
 }
 
 // Bytes to move into a run that currently ends at `end`, out of the `room` bytes
@@ -47,11 +47,11 @@ inline uint64_t CutToBoundary(uint64_t end, uint64_t room, uint64_t alignment) {
     return aligned_end - end;
 }
 
-// A batch boundary is only usable when it is also a multiple of the direct-I/O
-// block size: the direct path rejects a run it cannot align, so a boundary the
-// file system's stripe does not share would produce runs that are refused.
+// The writer can use a batch boundary whenever it is a positive power of two,
+// matching the master-side placement validation. Bucket capacity and object
+// alignment compatibility remain validated by the master.
 inline uint64_t UsableAlignment(uint64_t alignment) {
-    return alignment % kDirectAlignment == 0 ? alignment : 0;
+    return alignment != 0 && (alignment & (alignment - 1)) == 0 ? alignment : 0;
 }
 
 }  // namespace dfe

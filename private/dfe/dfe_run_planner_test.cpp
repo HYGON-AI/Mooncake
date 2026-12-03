@@ -6,7 +6,8 @@
  * request it asked for was transferred in full before it commits the object. The
  * assertions here pin the rules that make that safe: a run never exceeds the cap,
  * a cut lands on a batch boundary, a request split across runs is still covered
- * byte for byte, and a zero alignment reproduces the pre-change merge.
+ * byte for byte, and a zero alignment disables boundary cuts while retaining
+ * the intentional 4 MiB run cap.
  *
  * The boundary arithmetic is shared with the provider through
  * dfe_run_planner.h; this file re-implements only the merge loop around it, which
@@ -17,9 +18,11 @@
  *   /tmp/dfe_run_planner_test
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dfe_run_planner.h"
@@ -27,6 +30,7 @@
 namespace {
 
 using mooncake::dfe::CutToBoundary;
+using mooncake::dfe::kMaxIovChunk;
 using mooncake::dfe::kMaxMergedRun;
 using mooncake::dfe::RunCapacity;
 using mooncake::dfe::UsableAlignment;
@@ -73,8 +77,9 @@ uint64_t TakeFront(Window& window, uint64_t bytes) {
 // The merge loop from IoBatchImpl with the fd/iovec plumbing factored out. The
 // arithmetic it calls is the shared, production one.
 std::vector<Run> PlanRuns(const std::vector<Request>& requests,
-                          uint64_t raw_alignment) {
-    const uint64_t alignment = UsableAlignment(raw_alignment);
+                          uint64_t raw_alignment, bool is_write = true) {
+    const uint64_t alignment =
+        is_write ? UsableAlignment(raw_alignment) : 0;
     std::vector<Run> runs;
     for (size_t position = 0; position < requests.size(); ++position) {
         const auto& request = requests[position];
@@ -87,8 +92,11 @@ std::vector<Run> PlanRuns(const std::vector<Request>& requests,
                 const bool contiguous =
                     previous.offset + previous.total == window.offset;
                 const bool iov_count_fits =
+                    !is_write ||
                     request.iov_count <=
-                    1024 - std::min(previous.iov_count, uint64_t{1024});
+                        kMaxIovChunk -
+                            std::min(previous.iov_count,
+                                     static_cast<uint64_t>(kMaxIovChunk));
                 if (contiguous && previous.total < kMaxMergedRun &&
                     iov_count_fits) {
                     const uint64_t room = kMaxMergedRun - previous.total;
@@ -98,7 +106,6 @@ std::vector<Run> PlanRuns(const std::vector<Request>& requests,
                         take = window.remaining;
                     } else {
                         take = CutToBoundary(end, room, alignment);
-                        if (take > window.remaining) take = window.remaining;
                     }
                     if (take > 0) {
                         const uint64_t moved = TakeFront(window, take);
@@ -114,9 +121,14 @@ std::vector<Run> PlanRuns(const std::vector<Request>& requests,
             }
             Run run;
             run.offset = window.offset;
-            const uint64_t capacity = RunCapacity(alignment);
-            const uint64_t limit =
-                window.remaining < capacity ? window.remaining : capacity;
+            const uint64_t capacity =
+                is_write ? RunCapacity(alignment) : window.remaining;
+            uint64_t limit = std::min(window.remaining, capacity);
+            if (is_write && alignment != 0) {
+                const uint64_t to_boundary =
+                    CutToBoundary(window.offset, capacity, alignment);
+                if (to_boundary != 0) limit = std::min(limit, to_boundary);
+            }
             const uint64_t moved = TakeFront(window, limit);
             if (moved == 0) break;
             run.total = moved;
@@ -197,9 +209,12 @@ int main() {
                                        10 * 1024 * 1024, true}};
         auto runs = PlanRuns(requests, kBatchAlignment);
         CheckEqual(runs.size(), 3, "10 MiB object splits into 3 runs");
-        CheckEqual(runs[0].total, kMaxMergedRun, "first chunk is the cap");
-        CheckEqual(runs[1].total, kMaxMergedRun, "second chunk is the cap");
-        CheckEqual(runs[2].total, 2 * 1024 * 1024, "tail keeps the remainder");
+        if (runs.size() == 3) {
+            CheckEqual(runs[0].total, kMaxMergedRun, "first chunk is the cap");
+            CheckEqual(runs[1].total, kMaxMergedRun, "second chunk is the cap");
+            CheckEqual(runs[2].total, 2 * 1024 * 1024,
+                       "tail keeps the remainder");
+        }
         CheckCapAndContribution(runs, requests);
     }
 
@@ -207,33 +222,52 @@ int main() {
     //    cap, so it is cut at the batch boundary instead of being pushed whole
     //    into the next run.
     {
-        // 96 KiB objects: 42 fill 4032 KiB, the 43rd would reach 4224 KiB. The
-        // run must be cut at 4096 KiB, splitting that key.
+        // 96 KiB objects: 42 fill 4032 KiB, and the 43rd would end at
+        // 4128 KiB. The run must be cut at 4096 KiB, splitting that key.
         auto requests = EqualBatch(96 * 1024, 50);
         auto runs = PlanRuns(requests, kBatchAlignment);
         CheckEqual(runs.size(), 2, "the batch still needs only two writes");
-        CheckEqual(runs[0].offset + runs[0].total, 4096 * 1024,
-                   "first run ends on the boundary");
-        CheckEqual(runs[0].total % kBatchAlignment, 0,
-                   "first run length is a boundary multiple");
-        CheckEqual(runs[1].offset % kBatchAlignment, 0,
-                   "the tail run starts on the boundary");
-        CheckAlignedExcludingLast(runs, kBatchAlignment);
+        if (runs.size() == 2) {
+            CheckEqual(runs[0].offset + runs[0].total, 4096 * 1024,
+                       "first run ends on the boundary");
+            CheckEqual(runs[0].total % kBatchAlignment, 0,
+                       "first run length is a boundary multiple");
+            CheckEqual(runs[1].offset % kBatchAlignment, 0,
+                       "the tail run starts on the boundary");
+            CheckAlignedExcludingLast(runs, kBatchAlignment);
+        }
         CheckCapAndContribution(runs, requests);
-        // The 43rd key must be the one that spans both runs.
-        bool spanned = false;
-        for (const auto& run : runs) {
-            for (const auto& contribution : run.contributions) {
-                if (contribution.position == 42 && run.total > 0) {
-                    spanned = spanned || (run.offset > 0);
-                }
+        // The 43rd key must have bytes in both runs.
+        uint64_t first_part = 0;
+        uint64_t second_part = 0;
+        for (size_t index = 0; index < runs.size(); ++index) {
+            for (const auto& contribution : runs[index].contributions) {
+                if (contribution.position != 42) continue;
+                if (index == 0) first_part += contribution.bytes;
+                if (index == 1) second_part += contribution.bytes;
             }
         }
-        Check(spanned, "the straddling key continues in the second run");
+        Check(first_part > 0 && second_part > 0,
+              "the straddling key has bytes in both runs");
+        CheckEqual(first_part + second_part, 96 * 1024,
+                   "the straddling key keeps all bytes");
     }
 
-    // 4. Alignment zero reproduces the pre-change whole-run merge: nothing is
-    //    ever cut, so every request lands in exactly one run.
+    // 4. Alignment zero disables boundary cuts but keeps the intentional 4 MiB
+    //    run cap, so a large object is still split into bounded writes.
+    {
+        std::vector<Request> requests{{0, 10 * 1024 * 1024, 1,
+                                       10 * 1024 * 1024, true}};
+        auto runs = PlanRuns(requests, 0);
+        CheckEqual(runs.size(), 3, "zero alignment keeps the 4 MiB cap");
+        if (runs.size() == 3) {
+            CheckEqual(runs[0].total, kMaxMergedRun,
+                       "zero-alignment first chunk is capped");
+            CheckEqual(runs[1].total, kMaxMergedRun,
+                       "zero-alignment second chunk is capped");
+        }
+        CheckCapAndContribution(runs, requests);
+    }
     {
         auto requests = EqualBatch(96 * 1024, 120);
         auto runs = PlanRuns(requests, 0);
@@ -245,21 +279,40 @@ int main() {
         }
         for (size_t i = 0; i < pieces.size(); ++i) {
             CheckEqual(pieces[i], 1,
-                       "zero alignment keeps request " + std::to_string(i) +
-                           " whole");
+                       "zero alignment keeps each small request whole");
         }
         CheckCapAndContribution(runs, requests);
     }
 
-    // 5. A boundary the direct path cannot use disables cutting, so the shipped
-    //    configuration is the only one that opts in.
+    // 5. A batch can start at an unaligned file offset. The first new run must
+    //    stop at the next absolute boundary, then later cap-sized runs start on
+    //    boundaries as well.
+    {
+        std::vector<Request> requests{{96 * 1024, 10 * 1024 * 1024, 1,
+                                       10 * 1024 * 1024, true}};
+        auto runs = PlanRuns(requests, kBatchAlignment);
+        CheckEqual(runs.size(), 3, "unaligned large object uses three runs");
+        if (runs.size() == 3) {
+            CheckEqual(runs[0].offset + runs[0].total, 4 * 1024 * 1024,
+                       "unaligned first run stops at the absolute boundary");
+            CheckEqual(runs[1].offset % kBatchAlignment, 0,
+                       "second run starts aligned");
+            CheckEqual(runs[2].offset % kBatchAlignment, 0,
+                       "third run starts aligned");
+        }
+        CheckCapAndContribution(runs, requests);
+    }
+
+    // 6. A boundary the writer can use must be a power of two, matching the
+    //    master-side validation; malformed values disable boundary cuts.
     {
         CheckEqual(UsableAlignment(kBatchAlignment), kBatchAlignment,
                    "the default boundary is usable");
-        CheckEqual(UsableAlignment(1000), 0, "a non-block-multiple is rejected");
+        CheckEqual(UsableAlignment(3 * 1024 * 1024), 0,
+                   "a non-power-of-two boundary is rejected");
         CheckEqual(UsableAlignment(0), 0, "zero stays off");
         auto requests = EqualBatch(96 * 1024, 120);
-        auto runs = PlanRuns(requests, 1000);
+        auto runs = PlanRuns(requests, 3 * 1024 * 1024);
         std::vector<int> pieces(requests.size(), 0);
         for (const auto& run : runs) {
             for (const auto& contribution : run.contributions) {
@@ -267,20 +320,26 @@ int main() {
             }
         }
         for (size_t i = 0; i < pieces.size(); ++i) {
-            CheckEqual(pieces[i], 1, "unusable alignment still merges whole");
+            CheckEqual(pieces[i], 1,
+                       "invalid alignment keeps each request whole");
         }
-    }
-
-    // 6. Objects that exactly fill a boundary still fill the cap in one run.
-    {
-        auto requests = EqualBatch(kBatchAlignment, 12);  // 6 MiB
-        auto runs = PlanRuns(requests, kBatchAlignment);
-        CheckEqual(runs[0].total, kMaxMergedRun, "aligned objects fill the cap");
-        CheckAlignedExcludingLast(runs, kBatchAlignment);
         CheckCapAndContribution(runs, requests);
     }
 
-    // 7. mergeable == 0 objects must never be absorbed into a neighbour.
+    // 7. Objects that exactly fill a boundary still fill the cap in one run.
+    {
+        auto requests = EqualBatch(kBatchAlignment, 12);  // 6 MiB
+        auto runs = PlanRuns(requests, kBatchAlignment);
+        Check(!runs.empty(), "aligned objects produce a run");
+        if (!runs.empty()) {
+            CheckEqual(runs[0].total, kMaxMergedRun,
+                       "aligned objects fill the cap");
+            CheckAlignedExcludingLast(runs, kBatchAlignment);
+        }
+        CheckCapAndContribution(runs, requests);
+    }
+
+    // 8. mergeable == 0 objects must never be absorbed into a neighbour.
     {
         std::vector<Request> requests{{0, 1024, 1, 1024, false},
                                       {1024, 1024, 1, 1024, false}};
@@ -289,17 +348,19 @@ int main() {
         CheckCapAndContribution(runs, requests);
     }
 
-    // 8. Do not let a request push a run over the kernel iovec limit. The
+    // 9. Do not let a request push a run over the kernel iovec limit. The
     //    1023+2 case must start a new run; 1023+1 may still merge.
     {
         std::vector<Request> requests{{0, 1024, 1023, 1024, true},
                                       {1024, 1024, 2, 1024, true}};
         auto runs = PlanRuns(requests, kBatchAlignment);
-        CheckEqual(runs.size(), 2,
-                   "1023 plus 2 iovecs does not exceed the limit");
-        CheckEqual(runs[0].iov_count, 1023,
-                   "first run keeps its 1023 iovecs");
-        CheckEqual(runs[1].iov_count, 2, "second request starts a new run");
+        CheckEqual(runs.size(), 2, "1023 plus 2 iovecs does not exceed the limit");
+        if (runs.size() == 2) {
+            CheckEqual(runs[0].iov_count, 1023,
+                       "first run keeps its 1023 iovecs");
+            CheckEqual(runs[1].iov_count, 2,
+                       "second request starts a new run");
+        }
         CheckCapAndContribution(runs, requests);
     }
     {
@@ -307,12 +368,29 @@ int main() {
                                       {1024, 1024, 1, 1024, true}};
         auto runs = PlanRuns(requests, kBatchAlignment);
         CheckEqual(runs.size(), 1, "1023 plus 1 iovec reaches the limit");
-        CheckEqual(runs[0].iov_count, 1024,
-                   "merged run stays within the iovec limit");
+        if (runs.size() == 1) {
+            CheckEqual(runs[0].iov_count, 1024,
+                       "merged run stays within the iovec limit");
+        }
         CheckCapAndContribution(runs, requests);
     }
 
-    // 9. A request that declares more bytes than its iovecs cover must be
+    // 10. Read merging keeps its original ability to combine runs even when the
+    //    combined iovec count exceeds the kernel per-syscall limit; PositionalIo
+    //    owns that internal read-side chunking.
+    {
+        std::vector<Request> requests{{0, 1024, 1023, 1024, true},
+                                      {1024, 1024, 2, 1024, true}};
+        auto runs = PlanRuns(requests, kBatchAlignment, false);
+        CheckEqual(runs.size(), 1, "read requests still merge past iovec limit");
+        if (runs.size() == 1) {
+            CheckEqual(runs[0].iov_count, 1025,
+                       "read run retains all request iovecs");
+        }
+        CheckCapAndContribution(runs, requests);
+    }
+
+    // 11. A request that declares more bytes than its iovecs cover must be
     //    planned once and then stop, not spin. The provider has to report it as
     //    a failure; before the moved==0 guard this looped forever.
     {
@@ -334,7 +412,7 @@ int main() {
                    "request");
     }
 
-    // 10. Nothing may be lost or reordered: the runs cover the batch
+    // 12. Nothing may be lost or reordered: the runs cover the batch
     //     contiguously.
     {
         auto requests = EqualBatch(64 * 1024 + 4096, 200);
@@ -351,20 +429,18 @@ int main() {
         CheckCapAndContribution(runs, requests);
     }
 
-    // 11. An alignment larger than the cap cannot be reached by any cut; the
-    //     planner must degrade to the pre-change merge instead of spinning.
+    // 13. An alignment larger than the cap can still be reached if the absolute
+    //     run offset is already close enough to its boundary. The planner must
+    //     preserve that valid cut instead of treating the alignment as unusable.
     {
-        auto requests = EqualBatch(96 * 1024, 120);
-        auto runs = PlanRuns(requests, 8ULL * 1024 * 1024);
-        std::vector<int> pieces(requests.size(), 0);
-        for (const auto& run : runs) {
-            for (const auto& contribution : run.contributions) {
-                ++pieces[contribution.position];
-            }
-        }
-        for (size_t i = 0; i < pieces.size(); ++i) {
-            CheckEqual(pieces[i], 1,
-                       "oversized alignment degrades to whole-run merge");
+        std::vector<Request> requests{{12 * 1024 * 1024, 6 * 1024 * 1024, 1,
+                                       6 * 1024 * 1024, true}};
+        auto runs = PlanRuns(requests, 8 * 1024 * 1024);
+        CheckEqual(runs.size(), 2,
+                   "large alignment cuts at a reachable absolute boundary");
+        if (runs.size() == 2) {
+            CheckEqual(runs[0].offset + runs[0].total, 16 * 1024 * 1024,
+                       "large alignment cut reaches 16 MiB");
         }
         CheckCapAndContribution(runs, requests);
     }
