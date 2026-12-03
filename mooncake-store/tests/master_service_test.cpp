@@ -6148,7 +6148,8 @@ TEST_F(MasterServiceTest, DfsRootIdentityRepairRetriesWithoutReplacingBuckets) {
                     EXPECT_TRUE(MasterServiceTestPeer::HasDfsReplicaInMetadata(
                                     service, "repair_key")
                                     .value_or(false));
-                    EXPECT_TRUE(std::filesystem::exists(descriptor.file_path));
+                    EXPECT_TRUE(
+                        std::filesystem::exists(BucketPath(root, descriptor)));
                     const auto ping = service.Ping(context.client_id);
                     ASSERT_TRUE(ping);
                     EXPECT_FALSE(ping->dfs_root_binding.has_value());
@@ -6171,7 +6172,7 @@ TEST_F(MasterServiceTest, DfsRootIdentityRepairRetriesWithoutReplacingBuckets) {
             EXPECT_TRUE(MasterServiceTestPeer::HasDfsReplicaInMetadata(
                             service, "repair_key")
                             .value_or(false));
-            EXPECT_TRUE(std::filesystem::exists(descriptor.file_path));
+            EXPECT_TRUE(std::filesystem::exists(BucketPath(root, descriptor)));
             const auto ping = service.Ping(context.client_id);
             ASSERT_TRUE(ping);
             ASSERT_TRUE(ping->dfs_root_binding.has_value());
@@ -6216,7 +6217,7 @@ TEST_F(MasterServiceTest, DfsRootGuardAcceptsChangedDeviceOnAllowedFilesystem) {
             service.GetReplicaList("preserved_device_key", TenantId::Default());
         ASSERT_TRUE(query);
         ASSERT_NE(FindDfsDescriptor(query->replicas), nullptr);
-        EXPECT_TRUE(std::filesystem::exists(descriptor.file_path));
+        EXPECT_TRUE(std::filesystem::exists(BucketPath(root, descriptor)));
         auto ping = service.Ping(context.client_id);
         ASSERT_TRUE(ping);
         ASSERT_TRUE(ping->dfs_root_binding.has_value());
