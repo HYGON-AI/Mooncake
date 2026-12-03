@@ -174,12 +174,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         return initialized_.load(std::memory_order_acquire);
     }
 
-    // Whether the master can refresh a sealed bucket's mtime. Requires the
-    // POSIX adapter and the private extension with write-context enabled;
-    // published as the .mooncake_dfs_write_context_capability sidecar and read
-    // by clients to decide whether they may skip per-write mtime updates.
-    bool MtimeRefreshOnSeal() const { return mtime_refresh_on_seal_; }
-
     tl::expected<DistributedFSDescriptor, ErrorCode> Allocate(
         const std::string& key, uint64_t size) override;
 
@@ -383,6 +377,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      */
     size_t FlushDirtyMetadata();
 
+    // True when this allocator can refresh sealed bucket mtimes and will
+    // advertise that capability to clients.
+    bool MtimeRefreshOnSeal() const {
+        return bucket_recovery_enabled_ &&
+               provider_seal_notification_enabled_.load(
+                   std::memory_order_acquire);
+    }
+
     /**
      * @brief Number of buckets currently tracked (test/metrics helper).
      */
@@ -478,9 +480,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         // a sealed bucket: an unsealed one is deliberately not persisted at
         // all.
         bool meta_dirty = false;
-        // Set when a sealed bucket still needs its master-owned mtime
-        // refreshed. This is a one-shot best-effort update: on failure the flag
-        // is cleared and the master logs once instead of retrying.
+        // Set when a sealed bucket needs provider finalization.
         bool mtime_dirty = false;
         // Tombstoned entries, kept for eviction bookkeeping.
         uint64_t tombstones = 0;
@@ -609,9 +609,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     double eviction_low_watermark_ = 0.7;
     double low_utilization_threshold_ = 0.0;
     std::chrono::seconds eviction_check_interval_{5};
-    // With the POSIX adapter the client write handles may stop updating mtime,
-    // so the master refreshes it once when a bucket is sealed.
-    bool mtime_refresh_on_seal_ = false;
+    std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
     mutable std::mutex mutex_;
     // Serializes `.meta` writes and eviction deletion per bucket stripe while

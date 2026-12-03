@@ -59,15 +59,16 @@ int FakeAlignBatchOffset(void* /*user_data*/, uint64_t append_offset,
     return MOONCAKE_EXT_STATUS_OK;
 }
 
-int FakeConfigureWriteFd(void* /*user_data*/, int fd,
-                         uint64_t /*max_write_bytes*/) {
+int FakePrepareBucketWrite(void* /*user_data*/, int fd,
+                           uint64_t /*max_write_bytes*/,
+                           const char* /*dfs_root*/) {
     return fd >= 0 ? MOONCAKE_EXT_STATUS_OK
                    : MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
 }
 
-int FakeRefreshFileMtime(void* /*user_data*/, int fd) {
-    return fd >= 0 ? MOONCAKE_EXT_STATUS_OK
-                   : MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+int FakeSealBucket(void* /*user_data*/, const char* bucket_path) {
+    return bucket_path != nullptr ? MOONCAKE_EXT_STATUS_OK
+                                  : MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
 }
 
 int FakeBufferPolicy(void* /*user_data*/,
@@ -99,8 +100,8 @@ mooncake_dfe_extension_get(mooncake_dfe_ext* extension) {
     extension->user_data = nullptr;
     extension->io_batch = &FakeIoBatch;
     extension->align_batch_offset = &FakeAlignBatchOffset;
-    extension->configure_write_fd = &FakeConfigureWriteFd;
-    extension->refresh_file_mtime = &FakeRefreshFileMtime;
+    extension->prepare_bucket_write = &FakePrepareBucketWrite;
+    extension->seal_bucket = &FakeSealBucket;
     extension->buffer_policy = &FakeBufferPolicy;
     return MOONCAKE_EXT_STATUS_OK;
 }

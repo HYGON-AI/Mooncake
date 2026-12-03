@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define MOONCAKE_DFE_ABI_VERSION 3u
+#define MOONCAKE_DFE_ABI_VERSION 4u
 #define MOONCAKE_AHE_ABI_VERSION 1u
 
 enum {
@@ -117,8 +117,9 @@ typedef struct mooncake_ext_buffer_policy {
 /**
  * @brief DFS data-plane extension.
  *
- * All function pointers are optional. A caller must check for null before use
- * and fall back to its own implementation otherwise.
+ * The provider must implement the complete DFS data-plane contract exposed by
+ * this ABI. Optional behavior is selected by the provider's status returns;
+ * a loader must reject an extension with any required function pointer unset.
  */
 typedef struct mooncake_dfe_ext {
     uint32_t abi_version;
@@ -147,16 +148,24 @@ typedef struct mooncake_dfe_ext {
                               uint32_t* fits);
 
     /**
-     * Configure one bucket write handle. Returns MOONCAKE_EXT_STATUS_OK when
-     * the handle now skips the metadata work the provider is allowed to skip,
-     * MOONCAKE_EXT_STATUS_NOT_SUPPORTED when the filesystem has no such
-     * extension, or MOONCAKE_EXT_STATUS_IO_ERROR on a hard failure.
+     * Prepare one bucket write handle.
+     *
+     * The public caller decides whether the master capability permits this
+     * optimization and passes the root only for provider-local checks.
+     * Returns OK when the fd was configured, NOT_SUPPORTED/DISABLED when the
+     * baseline write path must be used, and IO_ERROR for a hard fd error. On
+     * failure the provider must leave the fd's write context unchanged.
      */
-    int (*configure_write_fd)(void* user_data, int fd,
-                              uint64_t max_write_bytes);
+    int (*prepare_bucket_write)(void* user_data, int fd,
+                                uint64_t max_write_bytes,
+                                const char* dfs_root);
 
-    /** Refresh a sealed bucket file's mtime on `fd`. */
-    int (*refresh_file_mtime)(void* user_data, int fd);
+    /**
+     * Notify the provider that a bucket was sealed. Returns OK when the
+     * notification completed, NOT_SUPPORTED/DISABLED/UNAVAILABLE when this
+     * capability should be disabled, and IO_ERROR for a per-bucket failure.
+     */
+    int (*seal_bucket)(void* user_data, const char* bucket_path);
 
     /**
      * Derive the unified DFS buffer admission budgets. The provider owns the

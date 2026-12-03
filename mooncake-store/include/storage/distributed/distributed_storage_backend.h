@@ -406,20 +406,11 @@ class DistributedStorageBackend
     // feature is off, where reads keep sharing bucket_id_cache_.
     std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
         bucket_id_read_cache_;
-    // Latched once the write-context ioctl fails or reports NOT_SUPPORTED.
-    // Config-off and a master that cannot refresh mtime are not latched here:
-    // they are re-evaluated on every cold open (config is process-lifetime;
-    // the master capability cache is reset on each epoch change), so a Master
-    // restart that flips the capability is observed. After this is set no
-    // further open probes the ioctl, so an unsupported filesystem cannot turn
-    // into an open+ioctl storm on every cold bucket.
-    std::atomic<bool> posix_write_context_unavailable_{false};
-    // Cached master capability answer: -1 unknown, 0 the master cannot refresh
-    // a sealed bucket's mtime (no private extension there), 1 it can. Reset to
-    // -1 on every accepted Master epoch change (AcquireBucketEpoch) so a
-    // restarted master's capability is re-read; the write-context ioctl is
-    // only enabled when the master can compensate.
-    std::atomic<int> master_mtime_refresh_support_{-1};
+    // Guarded by bucket_cache_mutex_. The capability is read once per master
+    // epoch; an unsupported write-context ioctl is latched for this process so
+    // unsupported filesystems are not reprobed on every cold bucket open.
+    std::optional<bool> bucket_write_context_capability_;
+    bool bucket_write_context_unavailable_ = false;
 
     tl::expected<void, ErrorCode> InitBucketModeLocked();
     tl::expected<void, ErrorCode> InitLocked();

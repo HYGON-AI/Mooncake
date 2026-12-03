@@ -23,6 +23,7 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <string>
 #include <vector>
 
 #include <fcntl.h>
@@ -768,56 +769,81 @@ int AlignBatchOffset(void*, uint64_t append_offset, uint64_t capacity,
     return MOONCAKE_EXT_STATUS_OK;
 }
 
-int ConfigureWriteFd(void*, int fd, uint64_t max_write_bytes) {
-    static const bool enabled =
-        EnvFlag("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED", true);
-    if (!enabled) {
-        // Pre-change behavior when disabled: no ioctl, mtime updated by the
-        // filesystem on every write. Report a distinguishable "disabled"
-        // status so the caller does not log that the optimization is active.
-        return MOONCAKE_EXT_STATUS_DISABLED;
-    }
+int PrepareBucketWrite(void*, int fd, uint64_t max_write_bytes,
+                       const char* dfs_root) {
+    try {
+        static const bool enabled =
+            EnvFlag("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED", true);
+        if (!enabled) return MOONCAKE_EXT_STATUS_DISABLED;
 #if defined(__linux__)
-    if (fd < 0) return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
-    mooncake::storage_ioctl::WriteContext context{};
-    context.is_iorank = 0;
-    context.size = max_write_bytes;
-    context.stage_flags = mooncake::storage_ioctl::kWriteStageSkipTime |
-                          mooncake::storage_ioctl::kWriteStageNoExtendLock;
-    if (::ioctl(fd, STORAGE_MPIO_SET_WRCONTEXT, &context) == 0) {
-        return MOONCAKE_EXT_STATUS_OK;
-    }
-    const int saved_errno = errno;
-    if (saved_errno == ENOTTY || saved_errno == EINVAL ||
-        saved_errno == EOPNOTSUPP) {
-        return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
-    }
-    return MOONCAKE_EXT_STATUS_IO_ERROR;
+        if (fd < 0 || dfs_root == nullptr) {
+            return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+        }
+        const std::string capability = std::string(dfs_root) +
+                                       "/.mooncake_dfs_write_context_capability";
+        const int cap_fd = ::open(capability.c_str(), O_RDONLY | O_CLOEXEC);
+        if (cap_fd < 0) return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+        char payload[64] = {};
+        ssize_t n = 0;
+        do {
+            n = ::read(cap_fd, payload, sizeof(payload) - 1);
+        } while (n < 0 && errno == EINTR);
+        const int close_result = ::close(cap_fd);
+        if (close_result != 0 || n <= 0 ||
+            std::string_view(payload, static_cast<size_t>(n)) !=
+                "mooncake-dfs-write-context-v1\n1\n") {
+            return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+        }
+        mooncake::storage_ioctl::WriteContext context{};
+        context.is_iorank = 0;
+        context.size = max_write_bytes;
+        context.stage_flags = mooncake::storage_ioctl::kWriteStageSkipTime |
+                              mooncake::storage_ioctl::kWriteStageNoExtendLock;
+        if (::ioctl(fd, STORAGE_MPIO_SET_WRCONTEXT, &context) == 0) {
+            return MOONCAKE_EXT_STATUS_OK;
+        }
+        const int saved_errno = errno;
+        if (saved_errno == ENOTTY || saved_errno == EINVAL ||
+            saved_errno == EOPNOTSUPP) {
+            return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+        }
+        return MOONCAKE_EXT_STATUS_IO_ERROR;
 #else
-    (void)fd;
-    (void)max_write_bytes;
-    return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+        (void)fd;
+        (void)max_write_bytes;
+        (void)dfs_root;
+        return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
 #endif
+    } catch (...) {
+        return MOONCAKE_EXT_STATUS_IO_ERROR;
+    }
 }
 
-int RefreshFileMtime(void*, int fd) {
+int SealBucket(void*, const char* bucket_path) {
+    try {
+        static const bool enabled =
+            EnvFlag("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED", true);
+        if (!enabled) return MOONCAKE_EXT_STATUS_DISABLED;
 #if defined(__linux__)
-    if (fd < 0) return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
-    unsigned int arg = 0;
-    if (::ioctl(fd, STORAGE_UPDATE_TIME, &arg) >= 0) {
-        return MOONCAKE_EXT_STATUS_OK;
-    }
-    const int saved_errno = errno;
-    if (saved_errno == ENOENT) return MOONCAKE_EXT_STATUS_OK;
-    if (saved_errno == ENOTTY || saved_errno == EINVAL ||
-        saved_errno == EOPNOTSUPP) {
-        return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
-    }
-    return MOONCAKE_EXT_STATUS_IO_ERROR;
+        if (bucket_path == nullptr) return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+        const int fd = ::open(bucket_path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) return errno == ENOENT ? MOONCAKE_EXT_STATUS_OK
+                                           : MOONCAKE_EXT_STATUS_IO_ERROR;
+        unsigned int arg = 0;
+        const int rc = ::ioctl(fd, STORAGE_UPDATE_TIME, &arg);
+        const int saved_errno = errno;
+        ::close(fd);
+        if (rc >= 0 || saved_errno == ENOENT) return MOONCAKE_EXT_STATUS_OK;
+        if (saved_errno == ENOTTY || saved_errno == EINVAL ||
+            saved_errno == EOPNOTSUPP) return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+        return MOONCAKE_EXT_STATUS_IO_ERROR;
 #else
-    (void)fd;
-    return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+        (void)bucket_path;
+        return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
 #endif
+    } catch (...) {
+        return MOONCAKE_EXT_STATUS_IO_ERROR;
+    }
 }
 
 int BufferPolicy(void*, const mooncake_ext_buffer_policy_query* query,
@@ -858,8 +884,8 @@ mooncake_dfe_extension_get(mooncake_dfe_ext* extension) {
     extension->user_data = nullptr;
     extension->io_batch = &IoBatch;
     extension->align_batch_offset = &AlignBatchOffset;
-    extension->configure_write_fd = &ConfigureWriteFd;
-    extension->refresh_file_mtime = &RefreshFileMtime;
+    extension->prepare_bucket_write = &PrepareBucketWrite;
+    extension->seal_bucket = &SealBucket;
     extension->buffer_policy = &BufferPolicy;
     return MOONCAKE_EXT_STATUS_OK;
 }

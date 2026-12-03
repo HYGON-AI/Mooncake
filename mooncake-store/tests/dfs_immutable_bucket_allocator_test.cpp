@@ -42,6 +42,7 @@
 #include "storage/distributed/posix_fs_adapter.h"
 #include "storage/distributed/dfs_log_limiter.h"
 #include "storage/distributed/dfs_root_identity.h"
+#include "ext/dfe_loader.h"
 
 namespace mooncake::test {
 
@@ -2082,11 +2083,6 @@ class DeleteCountingAdapter : public PosixFsAdapter {
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         return PosixFsAdapter::DeleteFile(path);
     }
-    tl::expected<void, ErrorCode> UpdateFileMtime(
-        const std::string& path) override {
-        ++mtime_calls;
-        return PosixFsAdapter::UpdateFileMtime(path);
-    }
 };
 
 int64_t DeleteMetric(const std::string& name) {
@@ -3064,6 +3060,31 @@ TEST(DfsWriteContextCapabilityTest, ParseRejectsMalformedPayloads) {
     // A null out-pointer is rejected without dereferencing it.
     EXPECT_FALSE(ParseDfsWriteContextCapability(
         SerializeDfsWriteContextCapability(true), nullptr));
+}
+
+TEST(DfsWriteContextCapabilityTest,
+     AllocatorOverwritesStaleCapabilityWithoutProvider) {
+    TempDir tmp("dfs_capability_publish_stale");
+    const std::string path = tmp.file(kDfsWriteContextCapabilityFileName);
+    {
+        std::ofstream out(path, std::ios::binary);
+        ASSERT_TRUE(out.good());
+        out << SerializeDfsWriteContextCapability(true);
+    }
+    if (mooncake::ext::DfeProvider::Instance().available()) {
+        GTEST_SKIP() << "provider is process-global and already loaded";
+    }
+    auto config = MakeBucketConfig(tmp.path(), 64 * 1024, 4);
+    config.ready_bucket_target = 0;
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    std::ifstream in(path, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    const std::string contents((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+    bool parsed = true;
+    ASSERT_TRUE(ParseDfsWriteContextCapability(contents, &parsed));
+    EXPECT_FALSE(parsed);
 }
 
 TEST(DfsWriteContextCapabilityTest, AllocatorPublishesCapabilityFileOnInit) {

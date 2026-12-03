@@ -12,7 +12,7 @@ HYGON-AI 的高性能优化已从公有树剥离为两个独立动态库，代�
 |---|---|---|
 | 1 | 读聚合并发 | 把同 fd、连续偏移的读请求合并为 run，多 run 走线程池并行；无 provider 时逐 task 串行读 |
 | 2 | 并发异步写 | 写请求同样合并为 run 后并行落盘；无 provider 时逐对象 `pwrite` |
-| 3 | 写 batch 512K 对齐并禁用区间扩展锁和时间 | 批量写按 512K 对齐放置（桶几何兼容时）；写前下发 `SKIP_TIME` + `NO_EXTEND_LOCK` 写上下文 ioctl，写后刷新 mtime。文件系统不支持时单次告警后降级，不再重试 |
+| 3 | 写 batch 512K 对齐并禁用区间扩展锁和时间 | 批量写按 512K 对齐放置（桶几何兼容时）；能力为 `1` 时写前下发 `SKIP_TIME` + `NO_EXTEND_LOCK`，写后由维护线程刷新 mtime。封桶通知失败后当前 bucket 只尝试一次；能力改为 `0` 后后续冷打开回退到基线 mtime 更新 |
 | 4 | 统一 buffer（低优），初始化 mapped 内存 | 由私有策略给出 buffer 准入水位；mapped 分配优先 AHE，失败回退 `hipHostMallocMapped`，再失败回退纯 pinned |
 
 ### AHE（`libmooncake_ahe.so.1`，HIP/GPU 侧扩展）

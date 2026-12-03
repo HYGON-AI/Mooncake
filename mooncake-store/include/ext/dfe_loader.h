@@ -43,10 +43,11 @@ class DfeProvider {
                           uint64_t* out_alignment, bool* fits) const;
 
     /** Returns MOONCAKE_EXT_STATUS_* or UNAVAILABLE without a provider. */
-    int ConfigureWriteFd(int fd, uint64_t max_write_bytes) const;
+    int PrepareBucketWrite(int fd, uint64_t max_write_bytes,
+                           const std::string& dfs_root) const;
 
     /** Returns MOONCAKE_EXT_STATUS_* or UNAVAILABLE without a provider. */
-    int RefreshFileMtime(int fd) const;
+    int SealBucket(const std::string& bucket_path) const;
 
     /**
      * Derive the unified DFS buffer admission budgets. Returns false when no

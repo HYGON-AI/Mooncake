@@ -12,7 +12,10 @@ the private `.so` files unless every item passes.
       `libmooncake_dfe.so.1`；启用 AHE 时同时生成 `libmooncake_ahe.so.1` 与
       `mc_copy_kernel.co`，且三者同目录。
 - [ ] 私有库 ABI 版本与公有 `mooncake_private_ext_abi.h` 一致
-      （DFE v3、AHE v1）；不一致时公有侧必须安全降级。
+      （DFE v4、AHE v1）；不一致时公有侧必须安全降级。
+- [ ] DFE v4 的 capability 文件由公共层原子发布；默认
+      `bucket_recovery_enabled=false` 时 capability 为 `0`，因此写上下文的
+      mtime 跳过优化和 NoExtendLock 优化均关闭，需记录与拆分前的性能对比。
 - [ ] 符号收窄：`nm -D --defined-only private/dist/libmooncake_dfe.so.1`
       只暴露 `mooncake_dfe_extension_get`；AHE 同理只暴露
       `mooncake_ahe_extension_get`。
@@ -38,8 +41,8 @@ the private `.so` files unless every item passes.
 ## 4. 有 .so 冒烟 / Smoke Test With Providers
 
 - [ ] 日志出现 `dfe_provider=loaded path=...`；HIP 环境出现 AHE 加载成功。
-- [ ] `io_batch`（读/写）、`align_batch_offset`、`configure_write_fd`、
-      `refresh_file_mtime`、`buffer_policy` 均被调用且有预期效果。
+- [ ] `io_batch`（读/写）、`align_batch_offset`、`prepare_bucket_write`、
+      `seal_bucket`、`buffer_policy` 均被调用且有预期效果。
 - [ ] ABI 不匹配（版本或 struct_size 不一致）时安全降级，不崩溃。
 - [ ] 性能不低于拆分前的 HYGON-AI 树（记录 baseline benchmark）。
 

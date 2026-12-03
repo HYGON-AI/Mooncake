@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <limits>
@@ -257,30 +258,16 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
                                      ? config.low_utilization_threshold
                                      : 0.0;
     eviction_check_interval_ = config.eviction_check_interval;
-    // The mtime refresh ioctl exists only on the POSIX adapter and only when
-    // the private extension is loaded. It is still gated by the pre-change
-    // write-context switch: when disabled the client keeps mtime updates in
-    // the filesystem, so the master must not refresh on seal.
-    const char* write_context_env =
-        std::getenv("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED");
-    // Same boolean rules as the client (TryParseBool): case-insensitive,
-    // trimmed, and 0/false/no/off/disable all switch it off. This keeps the
-    // two ends consistent, which matters because the ioctl suppresses the
-    // per-write mtime update the master has to compensate for on seal.
-    bool write_context_enabled = true;
-    if (write_context_env != nullptr && write_context_env[0] != '\0') {
-        const auto parsed = TryParseBool(write_context_env);
-        if (parsed.has_value()) {
-            write_context_enabled = *parsed;
-        } else {
-            LOG(WARNING) << "Invalid MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED="
-                         << write_context_env
-                         << "; treating it as enabled";
-        }
-    }
-    mtime_refresh_on_seal_ =
-        config.fs_adapter_type == "posix" && write_context_enabled &&
-        mooncake::ext::DfeProvider::Instance().available();
+    provider_seal_notification_enabled_ =
+        config.fs_adapter_type == "posix" &&
+        mooncake::ext::DfeProvider::Instance().available() &&
+        ([] {
+            const char* raw =
+                std::getenv("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED");
+            if (raw == nullptr || *raw == '\0') return true;
+            const auto parsed = TryParseBool(raw);
+            return parsed.value_or(true);
+        })();
     bucket_recovery_enabled_ = config.bucket_recovery_enabled;
 
     std::error_code ec;
@@ -430,30 +417,20 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         return tl::make_unexpected(initial_creation_error);
     }
 
-    // Advertise whether this master can refresh a sealed bucket's mtime, now
-    // that init has fully succeeded. Publishing only on success avoids leaving
-    // a stale capability behind when a later init step fails. The client only
-    // enables its write-context optimization when it parses "1"; a master
-    // without the private extension writes "0", so a split deployment keeps
-    // the per-write mtime update on the client and the mtime never freezes at
-    // the last real write. Atomic publish keeps a concurrent reader from
-    // seeing a half-written file; on failure the client treats the capability
-    // as absent (unsupported), the safe default.
-    {
-        const std::string capability_path =
-            fsdir_ + "/" + kDfsWriteContextCapabilityFileName;
-        const std::string capability =
-            SerializeDfsWriteContextCapability(mtime_refresh_on_seal_);
-        auto capability_published = PublishDfsFileAtomic(
-            *fs_adapter_, capability_path,
-            std::span<const char>(capability.data(), capability.size()));
-        if (!capability_published) {
-            LOG(WARNING)
-                << "Failed to publish DFS write-context capability to "
-                << capability_path
-                << ", error=" << capability_published.error()
-                << "; clients will keep per-write mtime updates";
-        }
+    // Advertise the allocator's effective capability through the public
+    // atomic sidecar. This deliberately does not depend on the private
+    // provider: a master without the DFE must overwrite a stale "1" with
+    // "0", so clients never skip their baseline mtime update accidentally.
+    const std::string capability = SerializeDfsWriteContextCapability(
+        MtimeRefreshOnSeal());
+    const std::span<const char> capability_data(capability.data(),
+                                                 capability.size());
+    if (auto published = PublishDfsFileAtomic(
+            *fs_adapter_, fsdir_ + "/" + kDfsWriteContextCapabilityFileName,
+            capability_data);
+        !published) {
+        LOG(WARNING) << "Failed to publish DFS bucket capability: "
+                     << published.error();
     }
 
     if (bucket_delete_concurrency_ > 0) {
@@ -626,7 +603,7 @@ void ImmutableBucketAllocator::SealActiveBucketLocked() {
     // metadata becomes worth persisting and its master-owned mtime must be
     // refreshed. Both I/O operations happen later, outside mutex_.
     if (bucket_recovery_enabled_) bucket.meta_dirty = true;
-    if (mtime_refresh_on_seal_) bucket.mtime_dirty = true;
+    if (MtimeRefreshOnSeal()) bucket.mtime_dirty = true;
     TrackLowUtilizationLocked(bucket);
 }
 
@@ -1974,7 +1951,8 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
             // Recovery is enabled here (the early return above), so a dirty
             // sealed bucket always owes a `.meta` write.
             const bool write_metadata = bucket->meta_dirty;
-            const bool touch_mtime = bucket->mtime_dirty;
+            const bool touch_mtime =
+                bucket_recovery_enabled_ && bucket->mtime_dirty;
             if (!bucket->sealed || (!write_metadata && !touch_mtime) ||
                 bucket->evicting) {
                 continue;
@@ -2040,9 +2018,9 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
     }
 
     // Phase 2: refresh mtime on the sealed data files, one open per bucket.
-    // This runs outside metadata_io_mutex_ and never blocks `.meta` writes. The
-    // mtime ioctl is best-effort: on failure log once and drop the request
-    // instead of retrying.
+    // This runs outside metadata_io_mutex_ and never blocks `.meta` writes.
+    // Each sealed bucket is attempted once. A failure is best-effort and is
+    // not retried by later flushes, matching the baseline behavior.
     for (const auto& item : mtime_items) {
         bool still_ours = true;
         {
@@ -2056,15 +2034,40 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
         // attempted; leave the flag cleared so it is not retried.
         if (!still_ours) continue;
 
-        auto updated = fs_adapter_->UpdateFileMtime(
+        const int status = mooncake::ext::DfeProvider::Instance().SealBucket(
             BucketDataPath(item.bucket_id));
-        if (!updated) {
+        if (status != MOONCAKE_EXT_STATUS_OK) {
+            if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
+                status == MOONCAKE_EXT_STATUS_DISABLED ||
+                status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED) {
+                const bool was_enabled =
+                    provider_seal_notification_enabled_.exchange(
+                        false, std::memory_order_acq_rel);
+                if (!was_enabled) break;
+                const std::string capability =
+                    SerializeDfsWriteContextCapability(false);
+                const std::span<const char> capability_data(
+                    capability.data(), capability.size());
+                if (fs_adapter_ &&
+                    !PublishDfsFileAtomic(
+                        *fs_adapter_,
+                        fsdir_ + "/" + kDfsWriteContextCapabilityFileName,
+                        capability_data)) {
+                    LOG(WARNING)
+                        << "Failed to disable DFS bucket capability after "
+                           "provider failure";
+                }
+            }
             static DfsLogLimiter log_limiter;
             if (auto suppressed = log_limiter.ShouldLog()) {
-                LOG(WARNING) << "Failed to refresh DFS bucket mtime, bucket_id="
-                             << item.bucket_id
-                             << ", error=" << updated.error()
-                             << ", not retrying, suppressed=" << *suppressed;
+                LOG(WARNING) << "Failed to finalize DFS bucket, bucket_id="
+                             << item.bucket_id << ", status=" << status
+                             << ", suppressed=" << *suppressed;
+            }
+            if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
+                status == MOONCAKE_EXT_STATUS_DISABLED ||
+                status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED) {
+                break;
             }
         }
     }
@@ -2303,7 +2306,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
         if (!victim->sealed) {
             victim->sealed = true;
             if (bucket_recovery_enabled_) victim->meta_dirty = true;
-            if (mtime_refresh_on_seal_) victim->mtime_dirty = true;
+            if (provider_seal_notification_enabled_) victim->mtime_dirty = true;
         }
         if (was_active) {
             active_bucket_id_ = -1;
@@ -2475,7 +2478,7 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
         if (!victim->sealed) {
             victim->sealed = true;
             if (bucket_recovery_enabled_) victim->meta_dirty = true;
-            if (mtime_refresh_on_seal_) victim->mtime_dirty = true;
+            if (provider_seal_notification_enabled_) victim->mtime_dirty = true;
         }
 
         pending.owner_ = this;

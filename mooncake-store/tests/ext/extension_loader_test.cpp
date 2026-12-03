@@ -91,12 +91,12 @@ void LoadedScenario() {
                                           &offset, &alignment, &fits));
     CHILD_CHECK(!fits);
 
-    // Write-handle and mtime hooks forward the status verbatim.
-    CHILD_CHECK(provider.ConfigureWriteFd(0, 1u << 20) ==
+    // Bucket lifecycle hooks forward the provider status verbatim.
+    CHILD_CHECK(provider.PrepareBucketWrite(0, 1u << 20, "/tmp") ==
                 MOONCAKE_EXT_STATUS_OK);
-    CHILD_CHECK(provider.ConfigureWriteFd(-1, 1u << 20) ==
+    CHILD_CHECK(provider.PrepareBucketWrite(-1, 1u << 20, "/tmp") ==
                 MOONCAKE_EXT_STATUS_INVALID_ARGUMENT);
-    CHILD_CHECK(provider.RefreshFileMtime(0) == MOONCAKE_EXT_STATUS_OK);
+    CHILD_CHECK(provider.SealBucket("bucket") == MOONCAKE_EXT_STATUS_OK);
 
     // The admission policy is fully owned by the provider.
     mooncake_ext_buffer_policy_query query{};
@@ -136,9 +136,9 @@ void AbsentScenario() {
     bool fits = false;
     CHILD_CHECK(!provider.AlignBatchOffset(0, 1u << 20, 4096, &offset,
                                            &alignment, &fits));
-    CHILD_CHECK(provider.ConfigureWriteFd(0, 1u << 20) ==
+    CHILD_CHECK(provider.PrepareBucketWrite(0, 1u << 20, "/tmp") ==
                 MOONCAKE_EXT_STATUS_UNAVAILABLE);
-    CHILD_CHECK(provider.RefreshFileMtime(0) ==
+    CHILD_CHECK(provider.SealBucket("bucket") ==
                 MOONCAKE_EXT_STATUS_UNAVAILABLE);
 
     mooncake_ext_buffer_policy_query query{};

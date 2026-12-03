@@ -85,9 +85,15 @@ void Load() {
     state.ext.abi_version = MOONCAKE_DFE_ABI_VERSION;
     state.ext.struct_size = sizeof(state.ext);
     const int rc = get_provider(&state.ext);
-    if (rc != MOONCAKE_EXT_STATUS_OK || state.ext.io_batch == nullptr) {
+    if (rc != MOONCAKE_EXT_STATUS_OK || state.ext.io_batch == nullptr ||
+        state.ext.align_batch_offset == nullptr ||
+        state.ext.prepare_bucket_write == nullptr ||
+        state.ext.seal_bucket == nullptr ||
+        state.ext.buffer_policy == nullptr) {
         state.state = "abi_mismatch";
-        state.detail = StatusName(rc);
+        state.detail = rc == MOONCAKE_EXT_STATUS_OK
+                           ? "missing_required_callback"
+                           : StatusName(rc);
         LOG(WARNING) << "dfe_provider=disabled reason=abi_mismatch path=" << path
                      << " status=" << state.detail;
         return;
@@ -143,18 +149,20 @@ bool DfeProvider::AlignBatchOffset(uint64_t append_offset, uint64_t capacity,
     return true;
 }
 
-int DfeProvider::ConfigureWriteFd(int fd, uint64_t max_write_bytes) const {
-    if (ext_ == nullptr || ext_->configure_write_fd == nullptr) {
+int DfeProvider::PrepareBucketWrite(int fd, uint64_t max_write_bytes,
+                                     const std::string& dfs_root) const {
+    if (ext_ == nullptr || ext_->prepare_bucket_write == nullptr) {
         return MOONCAKE_EXT_STATUS_UNAVAILABLE;
     }
-    return ext_->configure_write_fd(ext_->user_data, fd, max_write_bytes);
+    return ext_->prepare_bucket_write(ext_->user_data, fd, max_write_bytes,
+                                      dfs_root.c_str());
 }
 
-int DfeProvider::RefreshFileMtime(int fd) const {
-    if (ext_ == nullptr || ext_->refresh_file_mtime == nullptr) {
+int DfeProvider::SealBucket(const std::string& bucket_path) const {
+    if (ext_ == nullptr || ext_->seal_bucket == nullptr) {
         return MOONCAKE_EXT_STATUS_UNAVAILABLE;
     }
-    return ext_->refresh_file_mtime(ext_->user_data, fd);
+    return ext_->seal_bucket(ext_->user_data, bucket_path.c_str());
 }
 
 bool DfeProvider::BufferPolicy(const mooncake_ext_buffer_policy_query& query,
