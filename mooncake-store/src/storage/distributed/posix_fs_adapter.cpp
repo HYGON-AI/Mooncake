@@ -269,58 +269,6 @@ tl::expected<void, ErrorCode> PosixFsAdapter::CloseFile(int fd) {
     return {};
 }
 
-tl::expected<void, ErrorCode> PosixFsAdapter::SetBucketWriteContext(
-    int fd, uint64_t max_write_bytes) {
-#if defined(__linux__)
-    if (fd < 0) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-
-    // The write-context contract is private know-how: the provider owns the
-    // ioctl number, the flag semantics, and the range-lock layout. The public
-    // adapter only reports success, "not supported", or a hard failure.
-    const int rc =
-        mooncake::ext::DfeProvider::Instance().ConfigureWriteFd(fd,
-                                                                max_write_bytes);
-    if (rc == MOONCAKE_EXT_STATUS_OK) return {};
-    if (rc == MOONCAKE_EXT_STATUS_NOT_SUPPORTED ||
-        rc == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
-        rc == MOONCAKE_EXT_STATUS_DISABLED) {
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-    return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
-#else
-    (void)fd;
-    (void)max_write_bytes;
-    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-#endif
-}
-
-tl::expected<void, ErrorCode> PosixFsAdapter::UpdateFileMtime(
-    const std::string& path) {
-#if defined(__linux__)
-    // A write handle that skips the mtime update cannot refresh it, so the
-    // master does it once when the bucket is sealed. The provider owns the
-    // refresh command; opening and closing the handle stays generic here.
-    // This is best-effort: the caller logs and does not retry on failure.
-    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno == ENOENT) return {};
-        return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
-    }
-    const int rc =
-        mooncake::ext::DfeProvider::Instance().RefreshFileMtime(fd);
-    ::close(fd);
-    if (rc == MOONCAKE_EXT_STATUS_OK) return {};
-    if (rc == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
-        rc == MOONCAKE_EXT_STATUS_NOT_SUPPORTED) {
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
-#else
-    (void)path;
-    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-#endif
-}
-
 tl::expected<void, ErrorCode> PosixFsAdapter::PreallocateFile(
     const std::string& path, uint64_t size) {
     if (size > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {

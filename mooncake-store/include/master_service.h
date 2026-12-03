@@ -2302,6 +2302,7 @@ class MasterService {
     std::mutex dfs_retry_mutex_;
     std::condition_variable dfs_retry_cv_;
     std::mutex dfs_root_guard_mutex_;
+    std::mutex dfs_capability_publish_mutex_;
     std::string dfs_root_guard_path_;
     std::string dfs_root_guard_identity_;
     uint64_t dfs_root_guard_device_{0};

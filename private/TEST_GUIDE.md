@@ -1,6 +1,6 @@
 # 私有扩展（DFE / AHE）测试指导
 
-> 适用版本：ABI DFE v3、AHE v1。本文所有命令均以
+> 适用版本：ABI DFE v4、AHE v1。本文所有命令均以
 > `/stortest/wangrui_space/HYGON-AI/mooncake-das` 为仓库根目录。
 
 ## 0. 前置准备
@@ -209,8 +209,10 @@ export MOONCAKE_EXT_DIR=/stortest/wangrui_space/HYGON-AI/mooncake-das/private/di
 
 master 启动后在 DFS 根目录**原子发布**
 `.mooncake_dfs_write_context_capability`（内容
-`mooncake-dfs-write-context-v1\n0\n` 或 `...\n1\n`：`1` 表示 master 装了 DFE、
-能在 seal 时刷新桶 mtime；`0` 表示不能）。client 冷开时读取该文件：
+`mooncake-dfs-write-context-v1\n0\n` 或 `...\n1\n`：`1` 表示 master 能在 seal 时刷新桶
+mtime；`0` 表示不能）。默认 `bucket_recovery_enabled=false` 时值为 `0`，因此
+mtime 跳过和 NoExtendLock 优化都会关闭；发布前需记录与拆分前的性能对比。
+client 冷开时读取该文件：
 
 - **新 client**：只有解析到 `1` 才跳过“每次写更新 mtime”；文件缺失、损坏或为
   `0` 时一律保留每次写的 mtime 更新（安全默认，mtime 不会冻结）。
@@ -281,7 +283,7 @@ export MOONCAKE_DFS_BATCH_READ_STRIDE=2             # 合并读任务交错步�
 ### 6.1 1209 功能迁入回归
 
 H2D descriptor 复用、分组 kernel 和非对齐向量拷贝保留在 AHE。
-公有 wheel 不携带 provider 或 kernel，ABI 仍为 DFE v3、AHE v1。
+公有 wheel 不携带 provider 或 kernel，ABI 为 DFE v4、AHE v1。
 
 在同一 DTK 测试环境完成 `bash private/package_private_ext.sh` 后运行：
 

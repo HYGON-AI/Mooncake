@@ -1,5 +1,6 @@
 #include "master_service.h"
 #include "master_metric_manager.h"
+#include "ext/dfe_loader.h"
 #include "environ.h"
 #include "config/distributed_storage_config.h"
 #include "random.h"
@@ -58,29 +59,26 @@ DfsRootFileStatus ReadExpectedDfsRootFile(const std::string& path,
     }
 
     struct stat st {};
-    bool valid = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-                 static_cast<uint64_t>(st.st_size) == expected.size();
-    std::string contents;
-    if (valid) {
-        contents.resize(expected.size());
-        size_t offset = 0;
-        while (offset < contents.size()) {
-            const ssize_t count =
-                ::read(fd, contents.data() + offset, contents.size() - offset);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) {
-                valid = false;
-                break;
-            }
-            offset += static_cast<size_t>(count);
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        static_cast<uint64_t>(st.st_size) != expected.size()) {
+        (void)::close(fd);
+        return DfsRootFileStatus::kIoError;
+    }
+    std::string contents(expected.size(), '\0');
+    size_t offset = 0;
+    while (offset < contents.size()) {
+        const ssize_t count =
+            ::read(fd, contents.data() + offset, contents.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            (void)::close(fd);
+            return DfsRootFileStatus::kIoError;
         }
+        offset += static_cast<size_t>(count);
     }
-    const int close_result = ::close(fd);
-    if (close_result != 0) return DfsRootFileStatus::kIoError;
-    if (!valid || std::string_view(contents) != expected) {
-        return DfsRootFileStatus::kInvalid;
-    }
-    return DfsRootFileStatus::kMatch;
+    if (::close(fd) != 0) return DfsRootFileStatus::kIoError;
+    return std::string_view(contents) == expected ? DfsRootFileStatus::kMatch
+                                                   : DfsRootFileStatus::kInvalid;
 }
 
 bool ReadDfsRootIdentity(const std::string& marker_path,
@@ -167,7 +165,8 @@ bool WriteAll(int fd, const std::string& contents) {
 bool PublishExpectedDfsRootFile(const std::string& root,
                                 const std::string& path,
                                 const std::string& contents,
-                                int root_fd = AT_FDCWD) {
+                                int root_fd = AT_FDCWD,
+                                bool replace_existing = false) {
     const UUID suffix = generate_uuid();
     const std::string temp_path =
         path + "." + std::to_string(::getpid()) + "." +
@@ -199,20 +198,41 @@ bool PublishExpectedDfsRootFile(const std::string& root,
         return false;
     }
 
-    const int link_result =
-        ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
-    const int link_errno = errno;
-    if (link_result != 0 && link_errno != EEXIST) {
+    int publish_result = 0;
+    int publish_errno = 0;
+    if (replace_existing) {
+        publish_result = ::renameat(root_fd, temp_path.c_str(), root_fd,
+                                    path.c_str());
+        publish_errno = errno;
+    } else {
+        publish_result =
+            ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
+        publish_errno = errno;
+        if (publish_result == 0 || publish_errno == EEXIST) {
+            (void)::unlinkat(root_fd, temp_path.c_str(), 0);
+        }
+    }
+    if (publish_result != 0 &&
+        (!replace_existing && publish_errno != EEXIST)) {
         ::unlinkat(root_fd, temp_path.c_str(), 0);
         static DfsLogLimiter log_limiter;
         if (auto suppressed = log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to publish DFS root file " << path << ": "
-                       << std::strerror(link_errno)
+                       << std::strerror(publish_errno)
                        << ", suppressed=" << *suppressed;
         }
         return false;
     }
-    ::unlinkat(root_fd, temp_path.c_str(), 0);
+    if (replace_existing && publish_result != 0) {
+        ::unlinkat(root_fd, temp_path.c_str(), 0);
+        static DfsLogLimiter log_limiter;
+        if (auto suppressed = log_limiter.ShouldLog()) {
+            LOG(ERROR) << "Failed to replace DFS root file " << path << ": "
+                       << std::strerror(publish_errno)
+                       << ", suppressed=" << *suppressed;
+        }
+        return false;
+    }
 
     // EEXIST means another writer won the race, not that it published the
     // expected bytes. Re-read in both cases before declaring success.
@@ -828,33 +848,27 @@ void MasterService::ReconcileDfsRootFiles() {
     reconcile(root, kDfsRootMarkerFileName,
               std::string(kDfsRootMarkerPayload,
                           sizeof(kDfsRootMarkerPayload) - 1));
-    // Heal the write-context capability sidecar if it was removed (e.g. by an
-    // operator). Its value is process-deterministic; clients treat an absent
-    // or unparsable file as the safe default, so this only restores the
-    // optimization. A present file (valid or corrupt) is left in place to
-    // avoid clobbering on a transient read error; it is republished on the
-    // next master restart.
+    // Keep the capability sidecar equal to the allocator's effective public
+    // capability. This also repairs a stale "1" when a master starts without
+    // the private provider, while avoiding a steady-state rewrite.
     {
+        std::lock_guard capability_lock(dfs_capability_publish_mutex_);
         const bool expected_value =
-            bucket_allocator_ ? bucket_allocator_->MtimeRefreshOnSeal()
-                              : false;
+            bucket_allocator_ && bucket_allocator_->MtimeRefreshOnSeal();
         const std::string expected =
             SerializeDfsWriteContextCapability(expected_value);
         const std::string cap_path =
             root + "/" + kDfsWriteContextCapabilityFileName;
-        if (ReadExpectedDfsRootFile(cap_path, expected) ==
-            DfsRootFileStatus::kMissing) {
-            if (PublishExpectedDfsRootFile(root, cap_path, expected)) {
-                LOG(WARNING) << "Recreated missing DFS write-context "
-                                "capability "
-                             << cap_path;
-            } else {
+        const auto status = ReadExpectedDfsRootFile(cap_path, expected);
+        if (status == DfsRootFileStatus::kMissing ||
+            status == DfsRootFileStatus::kInvalid) {
+            if (!PublishExpectedDfsRootFile(root, cap_path, expected,
+                                            AT_FDCWD, true)) {
                 static DfsLogLimiter cap_log_limiter;
                 if (auto suppressed = cap_log_limiter.ShouldLog()) {
-                    LOG(ERROR)
-                        << "Failed to recreate missing DFS write-context "
-                           "capability "
-                        << cap_path << ", suppressed=" << *suppressed;
+                    LOG(ERROR) << "Failed to publish DFS write-context "
+                                  "capability "
+                               << cap_path << ", suppressed=" << *suppressed;
                 }
             }
         }

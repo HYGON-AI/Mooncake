@@ -3,6 +3,7 @@
 #include "storage/distributed/dfs_log_limiter.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -21,7 +22,6 @@
 #include <unordered_set>
 
 #include "environ.h"
-#include "bool_parser.h"
 #include "ext/dfe_loader.h"
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/dfs_io_timeout.h"
@@ -303,6 +303,8 @@ void DistributedStorageBackend::ResetFailedInitializationLocked() {
         bucket_id_cache_.clear();
         bucket_id_direct_cache_.clear();
         bucket_id_read_cache_.clear();
+        bucket_write_context_capability_.reset();
+        bucket_write_context_unavailable_ = false;
     }
     canonical_root_dir_.clear();
     if (fs_adapter_) (void)fs_adapter_->Shutdown();
@@ -476,98 +478,60 @@ DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
     // below can throw (e.g. bad_alloc) and used to leak it.
     FdGuard fd_guard{fs_adapter_.get(), fd};
 
-    // Write-context ioctl is a pure optimization. If the filesystem does not
-    // implement it, or rejects it for any other reason, fall back to the plain
-    // locked write path instead of failing the write. Once it fails the process
-    // stops probing it, so an unsupported filesystem never induces an
-    // open+ioctl+close storm for every cold bucket.
-    //
-    // The switch is also a safety escape hatch: when the operator turns it off
-    // both the client and the master must keep the filesystem mtime update.
-    // Parse it with the shared rules so FALSE/Off/disable behave like 0.
-    static const bool write_context_configured = [] {
-        const char* raw =
-            std::getenv("MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED");
-        if (raw == nullptr) return true;
-        return TryParseBool(raw).value_or(true);
-    }();
-    // Split deployments can run the master without the private extension.
-    // Skipping the per-write mtime update is only safe when the master
-    // advertised that it refreshes the mtime on seal; otherwise the value
-    // would freeze at the last real update. Cache the answer, but drop it on
-    // every Master epoch change (see AcquireBucketEpoch): a restarted master
-    // may run a different private-extension build and flip the capability, so
-    // a stale cache could keep skipping per-write mtime updates against a
-    // master that no longer compensates on seal.
-    const auto master_refreshes_mtime = [&]() {
-        const int cached =
-            master_mtime_refresh_support_.load(std::memory_order_relaxed);
-        if (cached >= 0) return cached != 0;
-        bool supported = false;
-        const std::string capability_path =
-            root_dir_ + "/" + kDfsWriteContextCapabilityFileName;
-        std::vector<char> contents(kMaxDfsWriteContextCapabilitySize);
-        auto read = fs_adapter_->ReadFile(capability_path, contents.data(),
-                                          contents.size());
-        if (read && *read <= kMaxDfsWriteContextCapabilitySize) {
-            (void)ParseDfsWriteContextCapability(
-                std::string_view(contents.data(), *read), &supported);
-        }
-        master_mtime_refresh_support_.store(supported ? 1 : 0,
-                                            std::memory_order_relaxed);
-        return supported;
-    };
-    if (distributed_config_.fs_adapter_type == "posix" &&
-        mooncake::ext::DfeProvider::Instance().available()) {
-        // Config-off and a master that cannot refresh mtime are re-evaluated
-        // on every cold open from cheap sources (a process-lifetime constant
-        // and the epoch-fresh capability cache above), so they are not latched
-        // here. Only a filesystem ioctl failure is permanent for this client
-        // and survives a Master generation change.
-        if (!write_context_configured) {
-            LOG_FIRST_N(INFO, 1)
-                << "DFS bucket write context disabled by configuration "
-                   "(MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED); keeping the "
-                   "per-write mtime update";
-        } else if (!master_refreshes_mtime()) {
-            LOG_FIRST_N(INFO, 1)
-                << "DFS bucket write context disabled: the master does not "
-                   "advertise sealed-bucket mtime refresh (private extension "
-                   "missing on the master?); keeping the per-write mtime "
-                   "update";
-        } else if (!posix_write_context_unavailable_.load(
-                       std::memory_order_relaxed)) {
-            auto context = fs_adapter_->SetBucketWriteContext(
-                fd_guard.fd, distributed_config_.bucket_capacity);
-            if (context) {
-                // One INFO per process; the ioctl is otherwise silent.
-                LOG_FIRST_N(INFO, 1)
-                    << "DFS bucket write context enabled: client skips "
-                       "per-write mtime updates (range locks retained)";
+    if (distributed_config_.fs_adapter_type == "posix") {
+        int prepare_status = MOONCAKE_EXT_STATUS_UNAVAILABLE;
+        bool master_refreshes_mtime = false;
+        {
+            std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
+            if (bucket_write_context_unavailable_) {
+                prepare_status = MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+            } else if (bucket_write_context_capability_.has_value()) {
+                master_refreshes_mtime = *bucket_write_context_capability_;
+                prepare_status = master_refreshes_mtime
+                                     ? MOONCAKE_EXT_STATUS_OK
+                                     : MOONCAKE_EXT_STATUS_DISABLED;
             } else {
-                posix_write_context_unavailable_.store(
-                    true, std::memory_order_relaxed);
-                static DfsLogLimiter log_limiter;
-                if (auto suppressed = log_limiter.ShouldLog()) {
-                    LOG(WARNING)
-                        << "DFS bucket write-context ioctl failed for " << path
-                        << " (error=" << context.error()
-                        << "); disabling it for this process and falling back "
-                           "to the legacy write path from now on, suppressed="
-                        << *suppressed;
+                std::array<char, kMaxDfsWriteContextCapabilitySize> payload{};
+                auto read = fs_adapter_->ReadFile(
+                    root_dir_ + "/" + kDfsWriteContextCapabilityFileName,
+                    payload.data(), payload.size());
+                if (read) {
+                    master_refreshes_mtime = ParseDfsWriteContextCapability(
+                        std::string_view(payload.data(), *read),
+                        &master_refreshes_mtime);
                 }
-                if (context.error() != ErrorCode::NOT_SUPPORTED) {
-                    // A hard error may have left the fd in an unknown state.
-                    // Replace it with a clean handle before writing through it.
-                    (void)fs_adapter_->CloseFile(fd_guard.fd);
-                    fd_guard.fd = -1;  // avoid a double-close if reopen fails
-                    auto reopened =
-                        fs_adapter_->OpenFileReadWriteExisting(path);
-                    if (!reopened) {
-                        return tl::make_unexpected(reopened.error());
-                    }
-                    fd_guard.fd = *reopened;
-                }
+                bucket_write_context_capability_ = master_refreshes_mtime;
+                prepare_status = master_refreshes_mtime
+                                     ? MOONCAKE_EXT_STATUS_OK
+                                     : MOONCAKE_EXT_STATUS_DISABLED;
+            }
+        }
+        if (prepare_status == MOONCAKE_EXT_STATUS_OK) {
+            prepare_status =
+                mooncake::ext::DfeProvider::Instance().PrepareBucketWrite(
+                    fd_guard.fd, distributed_config_.bucket_capacity,
+                    root_dir_);
+        }
+        if (prepare_status == MOONCAKE_EXT_STATUS_IO_ERROR) {
+            static DfsLogLimiter prepare_log_limiter;
+            if (auto suppressed = prepare_log_limiter.ShouldLog()) {
+                LOG(WARNING) << "DFS write-context preparation failed; "
+                                "reopening bucket fd, suppressed="
+                             << *suppressed;
+            }
+            (void)fs_adapter_->CloseFile(fd_guard.release());
+            auto reopened = fs_adapter_->OpenFileReadWriteExisting(path);
+            if (!reopened) return tl::make_unexpected(reopened.error());
+            fd_guard.fd = *reopened;
+        } else if (prepare_status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED ||
+                   prepare_status == MOONCAKE_EXT_STATUS_UNAVAILABLE) {
+            std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
+            bucket_write_context_unavailable_ = true;
+            static DfsLogLimiter unavailable_log_limiter;
+            if (auto suppressed = unavailable_log_limiter.ShouldLog()) {
+                LOG(INFO) << "DFS write-context optimization unavailable; "
+                             "using baseline bucket writes, suppressed="
+                          << *suppressed;
             }
         }
     }
@@ -771,12 +735,14 @@ DistributedStorageBackend::AcquireBucketEpoch(const UUID& epoch) {
         if (bucket_epoch_ != UUID{} && bucket_epoch_ != epoch)
             retired_bucket_epochs_.insert(bucket_epoch_);
         bucket_epoch_ = epoch;
-        // A restarted Master may run a different private-extension build, so
-        // its sealed-bucket mtime-refresh capability can flip. Drop the cached
-        // answer so the next cold write re-reads the capability file. The
-        // ioctl latch (posix_write_context_unavailable_) is a filesystem
-        // property and survives the generation change.
-        master_mtime_refresh_support_.store(-1, std::memory_order_relaxed);
+        // A restarted Master may run a different private-extension build.
+        // Reset the per-epoch capability decision so the next cold open reads
+        // the sidecar once for this master epoch.
+        {
+            std::lock_guard<std::mutex> cache_lock(bucket_cache_mutex_);
+            bucket_write_context_capability_.reset();
+            bucket_write_context_unavailable_ = false;
+        }
         bucket_epoch_identity_ = binding->identity;
         LOG(INFO) << "Invalidated " << *invalidated
                   << " DFS bucket handles before using a changed Master epoch";
