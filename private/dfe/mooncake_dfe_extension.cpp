@@ -38,10 +38,8 @@
 namespace {
 
 using mooncake::dfe::kDirectAlignment;
-constexpr size_t kMaxIovChunk =
-    static_cast<size_t>(mooncake::dfe::kMaxIovChunk);
+using mooncake::dfe::kMaxIovChunk;
 using mooncake::dfe::kMaxMergedRun;
-using mooncake::dfe::RunCapacity;
 using mooncake::dfe::CutToBoundary;
 using mooncake::dfe::UsableAlignment;
 // Batch boundary applied inside a bucket. Kept private together with the
@@ -316,13 +314,6 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment) {
     return remainder == 0 ? value : value + (alignment - remainder);
 }
 
-// Largest multiple of `alignment` that still fits the merge cap, and the cut
-// point that ends a run on a batch boundary, both live in dfe_run_planner.h
-// together with their standalone test.
-using mooncake::dfe::CutToBoundary;
-using mooncake::dfe::RunCapacity;
-using mooncake::dfe::UsableAlignment;
-
 // One positional transfer whose front is being consumed into runs. A cut may
 // land in the middle of an iovec, so the window tracks how far into the current
 // one the next run starts.
@@ -551,10 +542,12 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
                     previous.fd == request.fd &&
                     previous.direct == (request.direct_io != 0) &&
                     previous.offset + previous.total == window.offset;
-                // PositionalIo issues one syscall per run only while the run
-                // stays within the kernel's iovec limit. A run that grew past
-                // it would be re-chunked there on boundaries this planner never
-                // sees, so stop merging before that point instead.
+                // The 1024-iovec guard applies to writes only. Writes pack one
+                // object per iovec, so a run must stay within the syscall limit
+                // to keep its planned cut points. Reads keep their original
+                // semantics: PositionalIo chunks any oversized run itself, and
+                // a merged read run shares one status, so a short read in it
+                // fails every key in that run.
                 const bool iov_count_fits =
                     !write ||
                     request.iovec_count <=
@@ -593,20 +586,26 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
                     }
                 }
             }
-            // A new run is capped too, so a single object larger than the merge
-            // cap becomes several cap-sized runs instead of one huge transfer.
-            // Reads keep their previous uncapped single-request run.
+            // The production write path has mergeable=1 and one iovec per
+            // request. For those requests, a fitting tail is merged back into
+            // this run; other ABI shapes may legitimately start a new run.
+            // Reads keep their previous uncapped single-request run. On the
+            // write path a new run also stops at the last boundary inside the
+            // cap when it starts off a boundary, but only when the request is
+            // larger than the cap; a request that fits is merged back into the
+            // same run by the branch above, so the cut would not survive.
             Run run;
             run.fd = request.fd;
             run.offset = window.offset;
             run.direct = request.direct_io != 0;
-            const uint64_t capacity =
-                write ? RunCapacity(alignment) : window.remaining;
-            uint64_t limit = std::min(window.remaining, capacity);
-            if (write && alignment != 0) {
-                const uint64_t to_boundary =
-                    CutToBoundary(window.offset, capacity, alignment);
-                if (to_boundary != 0) limit = std::min(limit, to_boundary);
+            uint64_t limit = window.remaining;
+            if (write) {
+                limit = std::min(limit, kMaxMergedRun);
+                if (alignment != 0 && window.remaining > kMaxMergedRun) {
+                    const uint64_t to_boundary =
+                        CutToBoundary(window.offset, kMaxMergedRun, alignment);
+                    if (to_boundary != 0) limit = std::min(limit, to_boundary);
+                }
             }
             const uint64_t moved = TakeFront(window, limit, run.iovs);
             if (moved == 0) break;  // defensive: never spin on a stalled window

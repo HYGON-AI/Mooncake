@@ -19,26 +19,20 @@ namespace mooncake {
 namespace dfe {
 
 // Bound one merged run so a single syscall round trip never pins a large
-// temporary buffer or a long latency.
+// temporary buffer or a long latency. A usable alignment no larger than the cap
+// divides it evenly; larger alignments still use the 4 MiB cap directly.
 inline constexpr uint64_t kMaxMergedRun = 4ULL * 1024 * 1024;
 // Upper bound on iovecs per syscall: the kernel caps IOV_MAX at 1024.
 inline constexpr size_t kMaxIovChunk = 1024;
 // Alignment used by the direct-I/O bounce path.
 inline constexpr uint64_t kDirectAlignment = 4096;
 
-// Largest multiple of `alignment` that still fits the merge cap. An alignment
-// that does not divide the cap evenly, or that exceeds it, keeps the full cap so
-// a run can always make progress.
-inline uint64_t RunCapacity(uint64_t alignment) {
-    if (alignment == 0 || alignment > kMaxMergedRun) return kMaxMergedRun;
-    return kMaxMergedRun - (kMaxMergedRun % alignment);
-}
-
-// Bytes to move into a run that currently ends at `end`, out of the `room` bytes
-// still available under the cap. The run grows to the largest batch boundary
-// that fits, so it ends aligned and the request's tail starts one too. Returns 0
-// when no boundary is reachable without crossing the cap, or when alignment is
-// off; the caller then starts a fresh run, which is the pre-change behavior.
+// Bytes to move into a run that currently ends at `end`, out of the `room`
+// bytes still available under the cap. The run grows to the largest batch
+// boundary that fits, so it ends aligned and the request's tail starts one too.
+// Returns 0 when no boundary is reachable without crossing the cap, or when
+// alignment is off; the caller then starts a fresh run, which keeps the
+// existing whole-request merge behavior.
 inline uint64_t CutToBoundary(uint64_t end, uint64_t room, uint64_t alignment) {
     if (alignment == 0 || room == 0) return 0;
     const uint64_t max_end = end + room;

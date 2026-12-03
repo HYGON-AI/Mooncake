@@ -18,9 +18,9 @@ set_target_properties(
 install(TARGETS mooncake_dfe
         LIBRARY DESTINATION "${MOONCAKE_PRIVATE_EXT_INSTALL_DIR}")
 
-# Standalone check for the run-planning arithmetic. It links no project code, so
-# it also runs on a machine that cannot build the provider itself.
-option(MOONCAKE_ENABLE_DFE_TEST "Build the run-planner check" ON)
+# Provider self-checks: a standalone planner test that links no project code,
+# plus an ABI-level test that loads the built provider. Both run under ctest.
+option(MOONCAKE_ENABLE_DFE_TEST "Build the DFE provider self-checks" ON)
 
 if(MOONCAKE_ENABLE_DFE_TEST)
     add_executable(dfe_run_planner_test dfe_run_planner_test.cpp)
@@ -32,6 +32,12 @@ if(MOONCAKE_ENABLE_DFE_TEST)
     target_include_directories(dfe_io_batch_test PRIVATE
                                "${MOONCAKE_STORE_INCLUDE_DIR}")
     target_link_libraries(dfe_io_batch_test PRIVATE "${CMAKE_DL_LIBS}")
+    # The generator expression only expands to a path; it does not order the
+    # build, so depend on the provider explicitly to avoid loading a stale .so.
+    add_dependencies(dfe_io_batch_test mooncake_dfe)
+    # The failure-injection cases need rlimits/mmap; when those are unavailable
+    # the test exits 77 and ctest reports SKIP rather than a false pass.
     add_test(NAME dfe_io_batch_test
              COMMAND dfe_io_batch_test "$<TARGET_FILE:mooncake_dfe>")
+    set_tests_properties(dfe_io_batch_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
