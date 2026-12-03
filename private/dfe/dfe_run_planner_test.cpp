@@ -2,16 +2,16 @@
  * @file dfe_run_planner_test.cpp
  * @brief Standalone check for the write-run planning rules.
  *
- * The provider decides where a merged run ends, and the caller trusts that every
- * request it asked for was transferred in full before it commits the object. The
- * assertions here pin the rules that make that safe: a run never exceeds the cap,
- * a cut lands on a batch boundary, a request split across runs is still covered
- * byte for byte, and a zero alignment disables boundary cuts while retaining
- * the intentional 4 MiB run cap.
+ * The provider decides where a merged run ends, and the caller trusts that
+ * every request it asked for was transferred in full before it commits the
+ * object. The assertions here pin the rules that make that safe: a run never
+ * exceeds the cap, a cut lands on a batch boundary, a request split across runs
+ * is still covered byte for byte, and a zero alignment disables boundary cuts
+ * while retaining the intentional 4 MiB run cap.
  *
  * The boundary arithmetic is shared with the provider through
- * dfe_run_planner.h; this file re-implements only the merge loop around it, which
- * is the part that reads the ABI request array.
+ * dfe_run_planner.h; this file re-implements only the merge loop around it,
+ * which is the part that reads the ABI request array.
  *
  * Build and run:
  *   c++ -std=c++17 -O2 -o /tmp/dfe_run_planner_test dfe_run_planner_test.cpp
@@ -32,7 +32,6 @@ namespace {
 using mooncake::dfe::CutToBoundary;
 using mooncake::dfe::kMaxIovChunk;
 using mooncake::dfe::kMaxMergedRun;
-using mooncake::dfe::RunCapacity;
 using mooncake::dfe::UsableAlignment;
 
 constexpr uint64_t kBatchAlignment = 512ULL * 1024;
@@ -110,7 +109,8 @@ std::vector<Run> PlanRuns(const std::vector<Request>& requests,
                     if (take > 0) {
                         const uint64_t moved = TakeFront(window, take);
                         // A request may declare more bytes than its iovecs
-                        // cover; stop instead of spinning on an exhausted window.
+                        // cover; stop instead of spinning on an exhausted
+                        // window.
                         if (moved == 0) break;
                         previous.total += moved;
                         previous.iov_count += request.iov_count;
@@ -121,13 +121,14 @@ std::vector<Run> PlanRuns(const std::vector<Request>& requests,
             }
             Run run;
             run.offset = window.offset;
-            const uint64_t capacity =
-                is_write ? RunCapacity(alignment) : window.remaining;
-            uint64_t limit = std::min(window.remaining, capacity);
-            if (is_write && alignment != 0) {
-                const uint64_t to_boundary =
-                    CutToBoundary(window.offset, capacity, alignment);
-                if (to_boundary != 0) limit = std::min(limit, to_boundary);
+            uint64_t limit = window.remaining;
+            if (is_write) {
+                limit = std::min(limit, kMaxMergedRun);
+                if (alignment != 0 && window.remaining > kMaxMergedRun) {
+                    const uint64_t to_boundary =
+                        CutToBoundary(window.offset, kMaxMergedRun, alignment);
+                    if (to_boundary != 0) limit = std::min(limit, to_boundary);
+                }
             }
             const uint64_t moved = TakeFront(window, limit);
             if (moved == 0) break;
@@ -308,6 +309,8 @@ int main() {
     {
         CheckEqual(UsableAlignment(kBatchAlignment), kBatchAlignment,
                    "the default boundary is usable");
+        CheckEqual(UsableAlignment(2048), 2048,
+                   "a small power of two is still accepted");
         CheckEqual(UsableAlignment(3 * 1024 * 1024), 0,
                    "a non-power-of-two boundary is rejected");
         CheckEqual(UsableAlignment(0), 0, "zero stays off");
@@ -348,13 +351,25 @@ int main() {
         CheckCapAndContribution(runs, requests);
     }
 
+    // 8. An unmergeable request can start a fresh run even when a fitting tail
+    //    would otherwise be merged by the production write shape.
+    {
+        std::vector<Request> requests{{96 * 1024, 4 * 1024 * 1024, 1,
+                                       4 * 1024 * 1024, false}};
+        auto runs = PlanRuns(requests, kBatchAlignment);
+        CheckEqual(runs.size(), 1,
+                   "a non-mergeable request remains one capped run");
+        CheckCapAndContribution(runs, requests);
+    }
+
     // 9. Do not let a request push a run over the kernel iovec limit. The
     //    1023+2 case must start a new run; 1023+1 may still merge.
     {
         std::vector<Request> requests{{0, 1024, 1023, 1024, true},
                                       {1024, 1024, 2, 1024, true}};
         auto runs = PlanRuns(requests, kBatchAlignment);
-        CheckEqual(runs.size(), 2, "1023 plus 2 iovecs does not exceed the limit");
+        CheckEqual(runs.size(), 2,
+                   "1023 plus 2 iovecs does not exceed the limit");
         if (runs.size() == 2) {
             CheckEqual(runs[0].iov_count, 1023,
                        "first run keeps its 1023 iovecs");
@@ -375,14 +390,15 @@ int main() {
         CheckCapAndContribution(runs, requests);
     }
 
-    // 10. Read merging keeps its original ability to combine runs even when the
-    //    combined iovec count exceeds the kernel per-syscall limit; PositionalIo
-    //    owns that internal read-side chunking.
+    // 10. Read merging keeps its original ability to combine runs even when
+    //     the combined iovec count exceeds the kernel per-syscall limit;
+    //     PositionalIo owns that internal read-side chunking.
     {
         std::vector<Request> requests{{0, 1024, 1023, 1024, true},
                                       {1024, 1024, 2, 1024, true}};
         auto runs = PlanRuns(requests, kBatchAlignment, false);
-        CheckEqual(runs.size(), 1, "read requests still merge past iovec limit");
+        CheckEqual(runs.size(), 1,
+                   "read requests still merge past iovec limit");
         if (runs.size() == 1) {
             CheckEqual(runs[0].iov_count, 1025,
                        "read run retains all request iovecs");
@@ -429,11 +445,11 @@ int main() {
         CheckCapAndContribution(runs, requests);
     }
 
-    // 13. An alignment larger than the cap can still be reached if the absolute
-    //     run offset is already close enough to its boundary. The planner must
-    //     preserve that valid cut instead of treating the alignment as unusable.
+    // 13. An alignment larger than the cap can still be reached. Starting at
+    //     13 MiB (not a multiple of 8 MiB) distinguishes the last reachable
+    //     absolute boundary (16 MiB) from a naive cap-only cut (17 MiB).
     {
-        std::vector<Request> requests{{12 * 1024 * 1024, 6 * 1024 * 1024, 1,
+        std::vector<Request> requests{{13 * 1024 * 1024, 6 * 1024 * 1024, 1,
                                        6 * 1024 * 1024, true}};
         auto runs = PlanRuns(requests, 8 * 1024 * 1024);
         CheckEqual(runs.size(), 2,

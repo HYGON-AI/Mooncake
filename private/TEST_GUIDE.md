@@ -35,8 +35,8 @@ bash private/package_private_ext.sh
 ### DFS 批次对齐参数的进程侧配置
 
 `MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` 由 `libmooncake_dfe.so.1` 在各进程
-中分别读取，不是 master 下发给 client 的动态参数。因此，使用默认值以外的
-配置时，**master 和所有 client 进程都必须设置相同的值**：
+中分别读取，不是 master 下发给 client 的动态参数。使用默认值以外的配置时，
+**建议 master 和所有 client 设置相同的值，以获得预期的对齐收益**：
 
 ```bash
 # master 和每个 client 都设置，例如：
@@ -96,12 +96,14 @@ RESULT: PASS
 - `dfe_run_planner_test`：覆盖 4 MiB 上限、绝对 batch boundary、跨 run
   字节归属、读侧 iovec 合并和异常输入终止；
 - `dfe_io_batch_test`：通过真实 DFE ABI 和临时文件验证多 iovec 写入跨越
-  run 切分，以及超过 1024 个 iovec 的读侧内部分块。
+  run 切分，以及单请求超过 1024 个 iovec 的读侧内部分块和相邻请求
+  合并后的读侧分块。
 
 手动运行：
 
 ```bash
-ctest --test-dir private/build --output-on-failure
+cd private/build
+ctest --output-on-failure
 ```
 
 ---

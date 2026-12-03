@@ -53,10 +53,12 @@ cmake -S "${PRIVATE_ROOT}" -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DMOONCAKE_ENABLE_DFE="${ENABLE_DFE}" \
     -DMOONCAKE_ENABLE_AHE="${ENABLE_AHE}" \
+    -DMOONCAKE_ENABLE_DFE_TEST=ON \
     -DMOONCAKE_PRIVATE_EXT_INSTALL_DIR="${OUT_DIR}"
 cmake --build "${BUILD_DIR}" --config Release -j "${JOBS}"
 if [ "${ENABLE_DFE}" = "ON" ]; then
-    ctest --test-dir "${BUILD_DIR}" --build-config Release --output-on-failure
+    # CMake 3.17+ supports --no-tests=error; the project minimum is 3.17.
+    (cd "${BUILD_DIR}" && ctest -C Release --output-on-failure --no-tests=error)
 fi
 cmake --install "${BUILD_DIR}"
 
