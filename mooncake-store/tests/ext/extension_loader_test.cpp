@@ -8,7 +8,6 @@
 #include <unistd.h>
 
 #include <cstdlib>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -33,7 +32,7 @@ using mooncake::ext::DfeProvider;
 void PrepareEnv() {
     ::unsetenv("MOONCAKE_EXT_DIR");
     ::unsetenv("FAKE_DFE_BAD_ABI");
-    ::setenv("MOONCAKE_ENABLE_EXT", "1", 1);
+    ::unsetenv("MOONCAKE_ENABLE_EXT");
 }
 
 // Runs `body` in a child process. Returns the child's exit status.
@@ -52,7 +51,6 @@ int RunInChild(void (*body)()) {
 // Exercises every helper the public side may call when a real provider loads.
 void LoadedScenario() {
     PrepareEnv();
-    ::setenv("MOONCAKE_EXT_DIR", FAKE_DFE_PROVIDER_DIR, 1);
     const DfeProvider& provider = DfeProvider::Instance();
     CHILD_CHECK(provider.available());
     CHILD_CHECK(provider.state() == "loaded");
@@ -112,16 +110,12 @@ void LoadedScenario() {
     CHILD_CHECK(policy.high_watermark_denominator == 10);
 }
 
-// No library found anywhere: the public side must keep its baseline behavior.
+// A legacy override must not load a provider when the package has none.
 void AbsentScenario() {
     PrepareEnv();
-    ::setenv("MOONCAKE_EXT_DIR", "/nonexistent", 1);
+    ::setenv("MOONCAKE_EXT_DIR", FAKE_DFE_PROVIDER_DIR, 1);
     const DfeProvider& provider = DfeProvider::Instance();
-    if (provider.available()) {
-        // A real provider is installed in the default location of this machine;
-        // the fallback path cannot be exercised here without removing it.
-        return;
-    }
+    CHILD_CHECK(!provider.available());
     CHILD_CHECK(provider.state() == "absent");
 
     mooncake_ext_io_request request{};
@@ -149,7 +143,6 @@ void AbsentScenario() {
 void DisabledScenario() {
     PrepareEnv();
     ::setenv("MOONCAKE_ENABLE_EXT", "0", 1);
-    ::setenv("MOONCAKE_EXT_DIR", FAKE_DFE_PROVIDER_DIR, 1);
     const DfeProvider& provider = DfeProvider::Instance();
     CHILD_CHECK(!provider.available());
     CHILD_CHECK(provider.state() == "disabled");
@@ -157,7 +150,6 @@ void DisabledScenario() {
 
 void AbiMismatchScenario() {
     PrepareEnv();
-    ::setenv("MOONCAKE_EXT_DIR", FAKE_DFE_PROVIDER_DIR, 1);
     ::setenv("FAKE_DFE_BAD_ABI", "1", 1);
     const DfeProvider& provider = DfeProvider::Instance();
     CHILD_CHECK(!provider.available());

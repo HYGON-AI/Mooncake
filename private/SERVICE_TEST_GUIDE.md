@@ -29,20 +29,8 @@ AHE 在 client 首次触发 GPU mapped 分配时懒加载（不一定每次推�
 
 ## 二、开启方法
 
-默认配置下是开启的，把私有库so文件部署到固定目录即可，默认目录为 `/opt/mooncake/plugins`：
-
-```bash
-cp -r private/dist/* /opt/mooncake/plugins/
-```
-
-私有库按固定文件名查找，无需其他配置。若要放到自定义目录，需在需要加载
-私有库的进程启动前设置：
-
-```bash
-export MOONCAKE_EXT_DIR=/你的/自定义/路径
-```
-
-启动命令与之前完全一致，无需改动。
+按[内部 wheel 打包说明](../plugins/README.md)构建并安装含私有扩展的 wheel。
+Mooncake 默认从已安装的 `mooncake/plugins/` 目录按固定文件名加载私有库。
 
 依赖文件清单：
 
@@ -71,7 +59,7 @@ grep -E "dfe_provider|ahe_provider" client.log
 DFE 加载日志出现在**初始化 DFS bucket 存储的进程**中。client 上必有：
 
 ```
-dfe_provider=loaded path=/opt/mooncake/plugins/libmooncake_dfe.so.1
+dfe_provider=loaded path=.../mooncake/plugins/libmooncake_dfe.so.1
 ```
 
 master 只有在自身也配置了 DFS bucket 存储（`fsdir`）时才会初始化这部分，
@@ -80,7 +68,7 @@ master 只有在自身也配置了 DFS bucket 存储（`fsdir`）时才会初始
 client 在 HIP 环境首次触发 GPU mapped 分配后应有 AHE 加载日志：
 
 ```
-ahe_provider=loaded path=/opt/mooncake/plugins/libmooncake_ahe.so.1
+ahe_provider=loaded path=.../mooncake/plugins/libmooncake_ahe.so.1
 ```
 
 ### 未加载成功的日志
@@ -90,10 +78,10 @@ ahe_provider=loaded path=/opt/mooncake/plugins/libmooncake_ahe.so.1
 
 | 日志 | 说明的问题 | 处置 |
 |---|---|---|
-| `<prov>=absent file=...` | 默认目录与 `MOONCAKE_EXT_DIR` 都没有该文件 | 确认已拷到 `/opt/mooncake/plugins/`，或 `MOONCAKE_EXT_DIR` 指向正确 |
+| `<prov>=absent file=...` | 包内插件目录缺少该文件 | 检查当前 Python 环境安装的内部 wheel 是否包含该文件 |
 | `<prov>=disabled reason=not_enabled` | `MOONCAKE_ENABLE_EXT=0`，主动关闭 | 若要开启，`unset MOONCAKE_ENABLE_EXT` |
 | `<prov>=disabled reason=load_failed path=... detail=...` | `dlopen` 失败，通常是依赖库缺失 | 看 `detail`，用 `ldd` 排查（如 AHE 缺 `libgalaxyhip.so.5`） |
-| `<prov>=disabled reason=symbol_not_found path=...` | `.so` 存在但缺少入口符号 | 包不完整或被替换，重新部署 `dist/` |
+| `<prov>=disabled reason=symbol_not_found path=...` | `.so` 存在但缺少入口符号 | 检查内置的插件版本并重新构建内部 wheel |
 | `<prov>=disabled reason=abi_mismatch path=... status=...` | 私有库与公有 ABI 头版本不一致 | 用匹配的公有头重编私有库 |
 
 ## 五、测试准则
