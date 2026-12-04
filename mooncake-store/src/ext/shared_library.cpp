@@ -1,11 +1,8 @@
 #include "ext/shared_library.h"
 
 #include <cstdlib>
-#include <cstring>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
+#ifndef _WIN32
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
@@ -13,25 +10,6 @@
 #include "bool_parser.h"
 
 namespace mooncake::ext {
-namespace {
-
-constexpr char kDefaultProviderDir[] = "/opt/mooncake/plugins";
-
-bool ExistingFile(const std::string& path) {
-#ifdef _WIN32
-    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
-#else
-    return ::access(path.c_str(), R_OK) == 0;
-#endif
-}
-
-std::string Join(const std::string& dir, const char* file_name) {
-    if (dir.empty()) return {};
-    if (dir.back() == '/') return dir + file_name;
-    return dir + "/" + file_name;
-}
-
-}  // namespace
 
 SharedLibrary::~SharedLibrary() {
     // Deliberately no close: see the class comment.
@@ -74,17 +52,23 @@ void* SharedLibrary::Symbol(const char* name) const {
 #endif
 }
 
-std::string ResolveProviderPath(const char* file_name,
-                                const char* default_dir) {
-    const char* dir = std::getenv("MOONCAKE_EXT_DIR");
-    if (dir != nullptr && dir[0] != '\0') {
-        const std::string candidate = Join(dir, file_name);
-        if (ExistingFile(candidate)) return candidate;
-    }
-    const char* base =
-        default_dir != nullptr ? default_dir : kDefaultProviderDir;
-    const std::string candidate = Join(base, file_name);
-    if (ExistingFile(candidate)) return candidate;
+std::string ResolveProviderPath(const char* file_name) {
+#ifdef _WIN32
+    (void)file_name;
+#else
+    // The wheel places plugins beside the native executable and Store library.
+    static int anchor = 0;
+    Dl_info info{};
+    if (dladdr(&anchor, &info) == 0 || info.dli_fname == nullptr) return {};
+
+    const std::string image_path = info.dli_fname;
+    const size_t slash = image_path.find_last_of('/');
+    if (slash == std::string::npos) return {};
+
+    const std::string candidate =
+        image_path.substr(0, slash + 1) + "plugins/" + file_name;
+    if (::access(candidate.c_str(), R_OK) == 0) return candidate;
+#endif
     return {};
 }
 

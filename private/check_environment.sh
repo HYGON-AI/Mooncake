@@ -2,7 +2,7 @@
 # 新环境部署检查（在目标机执行）。
 #
 # 脚本默认检查自身所在目录，通常与 .so 一起打包；
-# 也可以指定目录：bash check_environment.sh /opt/mooncake/private-ext
+# 也可以传入已安装的插件目录：bash check_environment.sh /path/to/mooncake/plugins
 #
 # 检查项：系统架构、文件完整性、动态依赖可解析、运行时版本、
 #         ABI 握手（python3 可用时）、环境变量解析结果。
@@ -135,23 +135,6 @@ fi
 echo "[6] 环境变量解析"
 if [ "${MOONCAKE_ENABLE_EXT:-1}" = "0" ]; then
     say_warn "MOONCAKE_ENABLE_EXT=0，扩展加载被禁用"
-fi
-if [ -n "${MOONCAKE_EXT_DIR:-}" ]; then
-    if [ -d "$MOONCAKE_EXT_DIR" ]; then
-        say_ok "MOONCAKE_EXT_DIR=$MOONCAKE_EXT_DIR"
-        for lib in "$DFE" "$AHE"; do
-            [ -e "$EXT_DIR/$lib" ] || continue
-            if [ -f "$MOONCAKE_EXT_DIR/$lib" ]; then
-                say_ok "  $lib 位于 MOONCAKE_EXT_DIR 中"
-            else
-                say_warn "  $lib 不在 MOONCAKE_EXT_DIR 中，将回落到默认目录"
-            fi
-        done
-    else
-        say_fail "MOONCAKE_EXT_DIR 不是目录"
-    fi
-else
-    say_warn "未设置 MOONCAKE_EXT_DIR，将回落到 /opt/mooncake/plugins"
 fi
 
 echo "------------------------------------------------------------"

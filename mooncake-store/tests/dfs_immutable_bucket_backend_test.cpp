@@ -2258,7 +2258,7 @@ TEST_F(DfsBucketBackendTest, BatchReadIssuesOneReadPerObjectWithoutProvider) {
     // The provider is a process-wide singleton, so this baseline-only test
     // cannot run once a provider is loaded; the no-provider run covers it.
     if (mooncake::ext::DfeProvider::Instance().available()) {
-        GTEST_SKIP() << "DFE provider loaded; run without MOONCAKE_EXT_DIR";
+        GTEST_SKIP() << "DFE provider loaded; run with MOONCAKE_ENABLE_EXT=0";
     }
     const std::string key1 = "merged_task_key_1";
     const std::string key2 = "merged_task_key_2";

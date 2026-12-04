@@ -56,7 +56,7 @@ void Load() {
         LOG(INFO) << "dfe_provider=disabled reason=not_enabled";
         return;
     }
-    const std::string path = ResolveProviderPath(kDfeFileName, nullptr);
+    const std::string path = ResolveProviderPath(kDfeFileName);
     if (path.empty()) {
         state.state = "absent";
         state.detail = kDfeFileName;

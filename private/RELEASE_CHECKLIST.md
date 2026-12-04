@@ -25,9 +25,7 @@ the private `.so` files unless every item passes.
 ## 2. 部署布局 / Deployment Layout
 
 - [ ] master 只需要 `libmooncake_dfe.so.1`；client 需要两个 provider。
-- [ ] 两种解析方式均验证过：
-      1. `MOONCAKE_EXT_DIR` 目录（按固定文件名查找）；
-      2. 默认 `/opt/mooncake/plugins`。
+- [ ] 安装内部 wheel 后，进程从包内 `mooncake/plugins/` 按固定文件名加载。
 - [ ] `MOONCAKE_ENABLE_EXT=0` 可整体关闭两个 provider。
 - [ ] `mc_copy_kernel.co` 与 `libmooncake_ahe.so.1` 同目录。
 

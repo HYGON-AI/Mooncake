@@ -25,12 +25,8 @@ bash private/package_private_ext.sh
 > 需要再执行一次上面的 `cmake -S . -B build -DBUILD_UNIT_TESTS=ON`。
 > 测试二进制位于 `build/mooncake-store/tests/`。
 
-两个环境变量：
-
-| 变量 | 含义 |
-|---|---|
-| `MOONCAKE_EXT_DIR` | provider 目录；按固定文件名查找，未设置时回落 `/opt/mooncake/plugins` |
-| `MOONCAKE_ENABLE_EXT` | `0` 时两个 provider 都不加载（等价于"无 .so"） |
+安装内部 wheel 后，Mooncake 从包内的 `mooncake/plugins/` 加载扩展。
+设置 `MOONCAKE_ENABLE_EXT=0` 可关闭两个 provider。
 
 ### DFS 批次对齐参数的进程侧配置
 
@@ -114,12 +110,12 @@ ctest --output-on-failure
 ctest --test-dir build --output-on-failure -R "extension_loader"
 ```
 
-应看到 4 个用例全过：
+两个 CTest 测试项合计覆盖 4 个场景。
 
 | 用例 | 验证点 |
 |---|---|
 | `Loaded` | fake provider 全部回调（io_batch / align / fd / mtime / buffer_policy）契约 |
-| `Absent` | 目录里没有 provider → `available()==false`，调用方走兜底 |
+| `Absent` | 包内没有 provider，即使环境残留旧路径也走兜底 |
 | `Disabled` | `MOONCAKE_ENABLE_EXT=0` → 不加载 |
 | `AbiMismatch` | provider 返回 ABI 错误 → 安全降级、不崩溃 |
 
@@ -130,8 +126,7 @@ ctest --test-dir build --output-on-failure -R "extension_loader"
 ## 3. 第三层：无 .so 基线（降级正确性）
 
 ```bash
-unset MOONCAKE_EXT_DIR
-ctest --test-dir build --output-on-failure \
+MOONCAKE_ENABLE_EXT=0 ctest --test-dir build --output-on-failure \
       -R "dfs_immutable_bucket|file_storage|distributed_storage_config"
 ```
 
@@ -149,8 +144,12 @@ ctest --test-dir build --output-on-failure \
 
 只有断言**精确紧凑偏移**（0/4096/8192…）的用例仍需关掉对齐：
 
+共享库构建的测试使用 `build/mooncake-store/src/libmooncake_store.so`。
+把真实 DFE 插件放到它旁边的 `plugins/`，以复现 wheel 内的相对布局。
+
 ```bash
-export MOONCAKE_EXT_DIR=$PWD/private/dist
+mkdir -p build/mooncake-store/src/plugins
+install -m 0644 private/dist/libmooncake_dfe.so.1 build/mooncake-store/src/plugins/
 # 先按默认对齐跑一遍（含跨桶回归）：
 ctest --test-dir build --output-on-failure \
       -R "dfs_immutable_bucket|file_storage|distributed_storage_config"
@@ -219,13 +218,7 @@ cd private/dist && ./verify_release.sh
 
 ## 5. 第五层：服务级冒烟与日志确认
 
-按你现有方式启动 master 和 client，仅在**两个进程**前加同一环境变量：
-
-```bash
-export MOONCAKE_EXT_DIR=/stortest/wangrui_space/HYGON-AI/mooncake-das/private/dist
-# 启动 master（原命令不变）
-# 启动 client（原命令不变）
-```
+按[打包说明](../plugins/README.md)安装内部 wheel 后，启动 master 和 client。
 
 ### 升级顺序约束（写上下文 / mtime）
 
@@ -322,8 +315,8 @@ AHE 用例覆盖 kernel 入口、descriptor 重用、稀疏尾批次、非对齐
 ## 7. 性能对比步骤
 
 1. 固定同一构建产物、同一数据、同一并发，清 page cache 或统一预热；
-2. 先 `unset MOONCAKE_EXT_DIR` 跑 3 轮取中位数；
-3. 再 `export MOONCAKE_EXT_DIR=...` 跑 3 轮取中位数；
+2. 先设 `MOONCAKE_ENABLE_EXT=0` 启动服务，跑 3 轮取中位数；
+3. 取消该变量并重启服务，再跑 3 轮取中位数；
 4. 关注：batch_get QPS、put 吞吐、p99 延迟、CPU 使用率、iowait；
 5. 预期：有 `.so` 不明显退化；私有路径在批量读/写上应更优。
 
@@ -333,7 +326,7 @@ AHE 用例覆盖 kernel 入口、descriptor 重用、稀疏尾批次、非对齐
 
 - [ ] `verify_release.sh` RESULT: PASS
 - [ ] `check_environment.sh` RESULT: PASS（目标机）
-- [ ] `extension_loader_test` 4 个用例全过
+- [ ] `ctest -R extension_loader` 覆盖的 4 个场景全过
 - [ ] 无 `.so` 与有 `.so` 两轮 DFS 相关测试结果一致
 - [ ] master/client 日志出现 `dfe_provider=loaded`（HIP 环境另有 `ahe_provider=loaded`）
 - [ ] `MOONCAKE_ENABLE_EXT=0` 时两个 provider 都不加载，功能仍正确

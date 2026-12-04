@@ -35,7 +35,7 @@ void Load() {
         LOG(INFO) << "ahe_provider=disabled reason=not_enabled";
         return;
     }
-    const std::string path = ResolveProviderPath(kAheFileName, nullptr);
+    const std::string path = ResolveProviderPath(kAheFileName);
     if (path.empty()) {
         state.state = "absent";
         state.detail = kAheFileName;

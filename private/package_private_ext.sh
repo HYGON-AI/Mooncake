@@ -7,10 +7,8 @@
 #   package_private_ext.sh dfe        # 只编译 DFE（纯 POSIX，无需 HIP）
 #   package_private_ext.sh ahe        # 只编译 AHE（需要 HIP/DTK）
 #
-# The output directory is what an operator points the deployment at:
-#   MOONCAKE_EXT_DIR=<out_dir>
-# The loader looks every provider up by its fixed file name inside that single
-# directory (falling back to /opt/mooncake/plugins).
+# Stage the artifacts from this output directory for the internal wheel as
+# described in plugins/README.md.
 #
 # These artifacts are secret and must never be copied into the public wheel.
 set -euo pipefail
@@ -98,15 +96,10 @@ Private providers staged in ${OUT_DIR} (mode=${MODE})
 
 Two helper scripts are packaged alongside them:
   verify_release.sh     run on this build machine (already executed above)
-  check_environment.sh  run on the target host after copying the directory
+  check_environment.sh  run on the target host against installed mooncake/plugins/
 
-Deploy them as one directory and set:
-  export MOONCAKE_EXT_DIR=${OUT_DIR}
-
-Each provider is looked up by its fixed file name inside that directory. The
-loader resolves in this order:
-  1. \$MOONCAKE_EXT_DIR/<file name>
-  2. /opt/mooncake/plugins/<file name>
+See plugins/README.md for staging the binaries and building the internal wheel.
+Mooncake looks up the providers under the installed mooncake/plugins/ directory.
 Set MOONCAKE_ENABLE_EXT=0 to disable both providers without moving files.
 
 Master needs libmooncake_dfe.so.1; clients need both providers. When a provider

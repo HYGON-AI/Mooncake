@@ -17,9 +17,9 @@ set(MOONCAKE_STORE_INCLUDE_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-store/include"
     CACHE PATH "Path to mooncake-store/include")
 
-# The provider libraries are installed next to the loader's search path.
+# Stage the provider libraries for the internal wheel.
 set(MOONCAKE_PRIVATE_EXT_INSTALL_DIR
-    "/opt/mooncake/plugins"
+    "${CMAKE_CURRENT_BINARY_DIR}/dist"
     CACHE PATH "Install directory for the private providers")
 
 option(MOONCAKE_ENABLE_DFE "Build the DFS data-plane provider" ON)

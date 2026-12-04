@@ -35,14 +35,10 @@ class SharedLibrary {
 };
 
 /**
- * Resolve a provider library from, in order:
- *   1. `<MOONCAKE_EXT_DIR>/<file_name>`
- *   2. `<default_dir>/<file_name>`
- *
- * Only those two directories are consulted; there is no per-provider path
- * override. Returns an empty string when every candidate is unusable.
+ * Resolve `plugins/<file_name>` beside the loader's executable or shared
+ * library. Returns an empty string when the bundled provider is unavailable.
  */
-std::string ResolveProviderPath(const char* file_name, const char* default_dir);
+std::string ResolveProviderPath(const char* file_name);
 
 /** True unless `MOONCAKE_ENABLE_EXT` is explicitly disabled. */
 bool ExtensionsEnabled();
