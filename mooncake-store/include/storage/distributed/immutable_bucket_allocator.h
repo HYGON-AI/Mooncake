@@ -210,9 +210,18 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * not force eviction of already-existing buckets, so it can be set below
      * the current bucket count without immediate effect.
      *
-     * @return the previous value of max_bucket_count_.
+     * @return the previous max_bucket_count and any ready bucket IDs detached
+     * for deletion. The files must be deleted after releasing allocator locks.
      */
-    int64_t SetMaxBucketCount(int64_t new_max_bucket_count);
+    struct MaxBucketCountResult {
+        int64_t previous;
+        std::vector<int64_t> removed_ready_bucket_ids;
+    };
+
+    MaxBucketCountResult SetMaxBucketCount(int64_t new_max_bucket_count);
+
+    /** Delete files detached by SetMaxBucketCount, outside allocator locks. */
+    void DeleteBucketFilesForRuntimeTuning(int64_t bucket_id);
 
     /**
      * @brief Runtime-tunable bucket allocator knobs.
@@ -220,8 +229,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * Every field is applied under mutex_. Allocation timeout is snapshotted
      * at the start of each BatchAllocate; watermarks and the eviction interval
      * affect the next maintenance decision. Ready-pool changes affect future
-     * bucket creation and allocation decisions, while already-running bucket
-     * creation work may finish under the target it observed earlier.
+     * bucket creation and allocation decisions. An in-flight preallocation is
+     * published or discarded using the target value observed when it completes.
      */
     struct RuntimeTuning {
         std::optional<int64_t> ready_bucket_target;
@@ -662,17 +671,15 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     size_t ready_bucket_target_ = 4;
     size_t bucket_create_concurrency_ = 2;
     size_t bucket_delete_concurrency_ = 8;
-    // Snapshotted at the start of each BatchAllocate, before mutex_ is taken,
-    // so the wait budget never restarts mid-call and the setter needs no lock.
+    // Snapshotted at the start of each BatchAllocate so an in-flight batch
+    // keeps one deadline; updates are applied under mutex_.
     std::atomic<int64_t> bucket_allocation_timeout_ms_{25000};
 
     bool eviction_enabled_ = true;
     double eviction_high_watermark_ = 0.9;
     double eviction_low_watermark_ = 0.7;
     double low_utilization_threshold_ = 0.0;
-    // Read by the master's eviction thread through GetEvictionCheckInterval(),
-    // which is const and lock-free, so the value is stored atomically and the
-    // setter never needs mutex_.
+    // The getter is lock-free; updates themselves are applied under mutex_.
     std::atomic<int64_t> eviction_check_interval_seconds_{5};
     // Number of bucket creation workers started at Init(). Zero means the
     // synchronous creation path is the only one available, so

@@ -2152,7 +2152,8 @@ uint64_t ImmutableBucketAllocator::GetUsedBytes() const {
     return UsedBytesLocked();
 }
 
-int64_t ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
+ImmutableBucketAllocator::MaxBucketCountResult
+ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
     std::vector<int64_t> removed_ready_buckets;
     int64_t old = 0;
     {
@@ -2177,14 +2178,8 @@ int64_t ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count
         UpdateBucketPoolMetricsLocked();
     }
 
-    for (const int64_t bucket_id : removed_ready_buckets) {
-        DeleteBucketFiles(bucket_id);
-    }
     bucket_pool_cv_.notify_all();
-    LOG(INFO) << "Dynamic max_bucket_count changed from " << old << " to "
-              << new_max_bucket_count
-              << ", removed_ready_buckets=" << removed_ready_buckets.size();
-    return old;
+    return MaxBucketCountResult{old, std::move(removed_ready_buckets)};
 }
 
 ImmutableBucketAllocator::RuntimeTuning
@@ -2331,6 +2326,11 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
               << previous.eviction_check_interval_seconds.value_or(0) << "->"
               << applied.eviction_check_interval_seconds.value_or(0);
     return RuntimeTuningResult{std::move(previous), std::move(applied)};
+}
+
+void ImmutableBucketAllocator::DeleteBucketFilesForRuntimeTuning(
+    int64_t bucket_id) {
+    DeleteBucketFiles(bucket_id);
 }
 
 size_t ImmutableBucketAllocator::GetBucketCount() const {

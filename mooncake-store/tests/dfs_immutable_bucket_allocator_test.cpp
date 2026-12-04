@@ -3842,7 +3842,7 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningReadyTargetWithUnlimitedMax) {
 
     // max_bucket_count 0 means unlimited, so it must not cap the ready target.
     // Treating it as a numeric ceiling would reject every positive value.
-    EXPECT_EQ(alloc.SetMaxBucketCount(0), 8);
+    EXPECT_EQ(alloc.SetMaxBucketCount(0).previous, 8);
     ImmutableBucketAllocator::RuntimeTuning grow;
     grow.ready_bucket_target = 6;
     auto grown = alloc.ApplyRuntimeTuning(grow);
@@ -3850,7 +3850,7 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningReadyTargetWithUnlimitedMax) {
     EXPECT_EQ(grown->current.ready_bucket_target.value_or(-1), 6);
 
     // A positive cap still bounds the ready target.
-    EXPECT_EQ(alloc.SetMaxBucketCount(4), 0);
+    EXPECT_EQ(alloc.SetMaxBucketCount(4).previous, 0);
     ImmutableBucketAllocator::RuntimeTuning too_large;
     too_large.ready_bucket_target = 5;
     auto rejected = alloc.ApplyRuntimeTuning(too_large);

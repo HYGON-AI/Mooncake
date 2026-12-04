@@ -163,8 +163,10 @@ class MasterService {
     /**
      * @brief Dynamically set the max_bucket_count of the DFS bucket allocator.
      *
-     * Only valid in BUCKET mode; returns UNAVAILABLE_IN_CURRENT_MODE otherwise.
-     * @return the previous max_bucket_count on success.
+     * Only valid in BUCKET mode. Returns UNAVAILABLE_IN_CURRENT_MODE when the
+     * allocator is not configured; returns UNAVAILABLE_IN_CURRENT_STATUS when
+     * a configured allocator is temporarily uninitialized. The return value is
+     * the previous max_bucket_count on success.
      */
     tl::expected<int64_t, ErrorCode> SetDfsMaxBucketCount(
         int64_t new_max_bucket_count);
@@ -193,7 +195,7 @@ class MasterService {
         std::optional<int64_t> eviction_check_interval_seconds;
     };
 
-    /** Snapshot of the tunable values, or UNAVAILABLE_IN_CURRENT_MODE. */
+    /** Snapshot of the tunable values, or a mode/status availability error. */
     tl::expected<DfsBucketTuning, ErrorCode> GetDfsBucketTuning() const;
 
     struct DfsBucketTuningResult {
@@ -204,8 +206,8 @@ class MasterService {
     /**
      * @brief Apply a partial tuning update to the bucket allocator.
      *
-     * Only valid in BUCKET mode. Returns the values in effect before the call
-     * on success, and leaves the allocator unchanged on any validation error.
+     * Only valid in BUCKET mode. On success, returns both the values before and
+     * after the update; a rejected update leaves the allocator unchanged.
      */
     tl::expected<DfsBucketTuningResult, ErrorCode> SetDfsBucketTuning(
         const DfsBucketTuning& update);

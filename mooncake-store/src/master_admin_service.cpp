@@ -1906,8 +1906,9 @@ void MasterAdminServer::HandleSetDfsBucketTuning(
                     "workers and must be positive";
             } else if (result.error() == ErrorCode::INVALID_PARAMS) {
                 message +=
-                    "; check ranges and ensure eviction_low_watermark is "
-                    "less than eviction_high_watermark";
+                    "; check parameter ranges, max_bucket_count, and "
+                    "ensure eviction_low_watermark is less than "
+                    "eviction_high_watermark";
             }
             WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
                                result.error(), std::move(message));
