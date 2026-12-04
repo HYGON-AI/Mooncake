@@ -1227,13 +1227,7 @@ ImmutableBucketAllocator::EnsureActiveBucket(
 
     std::optional<std::chrono::steady_clock::time_point> rollover_started;
     bool pool_exhaustion_recorded = false;
-    // Report the budget the caller's deadline was computed from. Falling back
-    // to the live value keeps direct callers (and 0-initialised default) from
-    // logging a meaningless zero.
-    const int64_t timeout_ms =
-        batch_timeout_ms > 0
-            ? batch_timeout_ms
-            : bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
+    const int64_t timeout_ms = batch_timeout_ms;
     const auto timed_out = [&]() {
         static DfsLogLimiter timeout_log_limiter;
         if (auto suppressed = timeout_log_limiter.ShouldLog()) {
@@ -2152,8 +2146,14 @@ uint64_t ImmutableBucketAllocator::GetUsedBytes() const {
     return UsedBytesLocked();
 }
 
-ImmutableBucketAllocator::MaxBucketCountResult
+tl::expected<ImmutableBucketAllocator::MaxBucketCountResult, ErrorCode>
 ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
+    if (new_max_bucket_count < 0 ||
+        (new_max_bucket_count > 0 &&
+         static_cast<uint64_t>(new_max_bucket_count) >
+             std::numeric_limits<uint64_t>::max() / bucket_capacity_)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     std::vector<int64_t> removed_ready_buckets;
     int64_t old = 0;
     {
@@ -2161,7 +2161,9 @@ ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count) {
         old = max_bucket_count_;
         max_bucket_count_ = new_max_bucket_count;
 
-        while (ready_bucket_ids_.size() > EffectiveReadyTargetLocked()) {
+        while (new_max_bucket_count > 0 &&
+               buckets_.size() > static_cast<size_t>(new_max_bucket_count) &&
+               !ready_bucket_ids_.empty()) {
             const int64_t bucket_id = ready_bucket_ids_.back();
             ready_bucket_ids_.pop_back();
             auto it = buckets_.find(bucket_id);
@@ -2197,41 +2199,49 @@ ImmutableBucketAllocator::GetRuntimeTuning() const {
 }
 
 tl::expected<ImmutableBucketAllocator::RuntimeTuningResult, ErrorCode>
-ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
+ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuningUpdate& update,
+                                             std::string* error_message) {
+    const auto invalid = [error_message](std::string message) {
+        if (error_message != nullptr) *error_message = message;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    };
     if (update.ready_bucket_target.has_value() &&
         *update.ready_bucket_target <= 0) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return invalid("ready_bucket_target must be positive");
     }
     if (update.bucket_allocation_timeout_ms.has_value() &&
         (*update.bucket_allocation_timeout_ms <= 0 ||
          *update.bucket_allocation_timeout_ms >
              kMaxDfsRuntimeBucketAllocationTimeoutMs)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return invalid("bucket_allocation_timeout_ms must be in [1, 600000]");
     }
     if (update.eviction_check_interval_seconds.has_value() &&
         (*update.eviction_check_interval_seconds <= 0 ||
          *update.eviction_check_interval_seconds >
              kMaxDfsRuntimeEvictionIntervalSeconds)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return invalid(
+            "eviction_check_interval_seconds must be in [1, 3600]");
     }
     const auto valid_watermark = [](double value) {
         return value >= 0.0 && value <= 1.0;
     };
     if (update.eviction_high_watermark.has_value() &&
         !valid_watermark(*update.eviction_high_watermark)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return invalid("eviction_high_watermark must be in [0, 1]");
     }
     if (update.eviction_low_watermark.has_value() &&
         !valid_watermark(*update.eviction_low_watermark)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return invalid("eviction_low_watermark must be in [0, 1]");
     }
     RuntimeTuning previous;
     RuntimeTuning applied;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!initialized_.load(std::memory_order_acquire)) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            if (error_message != nullptr) {
+                *error_message = "bucket allocator is not initialized";
+            }
+            return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         previous.ready_bucket_target =
             static_cast<int64_t>(ready_bucket_target_);
@@ -2249,7 +2259,8 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
         // Cross-field validation uses the merged result, so updating only one
         // side is checked against the other side's current value.
         if (!(next_low >= 0.0 && next_low < next_high && next_high <= 1.0)) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            return invalid("eviction_low_watermark must be less than "
+                           "eviction_high_watermark");
         }
 
         const size_t previous_ready_target = ready_bucket_target_;
@@ -2258,7 +2269,8 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
         if (update.ready_bucket_target.has_value() &&
             max_bucket_count_ > 0 &&
             *update.ready_bucket_target > max_bucket_count_) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            return invalid("ready_bucket_target cannot exceed "
+                           "max_bucket_count");
         }
         if (update.ready_bucket_target.has_value() &&
             *update.ready_bucket_target > 0 &&
@@ -2268,6 +2280,11 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
             // StopBucketWorkers changes both flags under this lock, so a
             // concurrent update cannot enable a ready pool after its workers
             // have started shutting down.
+            if (error_message != nullptr) {
+                *error_message =
+                    "ready_bucket_target requires active bucket creation "
+                    "workers";
+            }
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
         }
@@ -2310,21 +2327,19 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
 
     bucket_pool_cv_.notify_all();
     LOG(INFO) << "Dynamic DFS bucket tuning applied"
-              << ", ready_bucket_target="
-              << previous.ready_bucket_target.value_or(0)
-              << "->" << applied.ready_bucket_target.value_or(0)
+              << ", ready_bucket_target=" << previous.ready_bucket_target << "->"
+              << applied.ready_bucket_target
               << ", bucket_allocation_timeout_ms="
-              << previous.bucket_allocation_timeout_ms.value_or(0) << "->"
-              << applied.bucket_allocation_timeout_ms.value_or(0)
+              << previous.bucket_allocation_timeout_ms << "->"
+              << applied.bucket_allocation_timeout_ms
               << ", eviction_high_watermark="
-              << previous.eviction_high_watermark.value_or(0.0) << "->"
-              << applied.eviction_high_watermark.value_or(0.0)
-              << ", eviction_low_watermark="
-              << previous.eviction_low_watermark.value_or(0.0) << "->"
-              << applied.eviction_low_watermark.value_or(0.0)
+              << previous.eviction_high_watermark << "->"
+              << applied.eviction_high_watermark
+              << ", eviction_low_watermark=" << previous.eviction_low_watermark
+              << "->" << applied.eviction_low_watermark
               << ", eviction_check_interval_seconds="
-              << previous.eviction_check_interval_seconds.value_or(0) << "->"
-              << applied.eviction_check_interval_seconds.value_or(0);
+              << previous.eviction_check_interval_seconds << "->"
+              << applied.eviction_check_interval_seconds;
     return RuntimeTuningResult{std::move(previous), std::move(applied)};
 }
 

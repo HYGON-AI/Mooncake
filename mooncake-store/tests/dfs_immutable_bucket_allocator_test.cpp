@@ -3666,12 +3666,11 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningReportsStartupValues) {
     ASSERT_TRUE(alloc.Init(config));
 
     const auto tuning = alloc.GetRuntimeTuning();
-    ASSERT_TRUE(tuning.ready_bucket_target.has_value());
-    EXPECT_EQ(*tuning.ready_bucket_target, 0);
-    EXPECT_EQ(tuning.bucket_allocation_timeout_ms.value_or(0), 12345);
-    EXPECT_EQ(tuning.eviction_check_interval_seconds.value_or(0), 7);
-    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark.value_or(0.0), 0.85);
-    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark.value_or(0.0), 0.65);
+    EXPECT_EQ(tuning.ready_bucket_target, 0);
+    EXPECT_EQ(tuning.bucket_allocation_timeout_ms, 12345);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 7);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.85);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.65);
     EXPECT_EQ(alloc.GetEvictionCheckInterval(), std::chrono::seconds(7));
 }
 
@@ -3685,19 +3684,18 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningAppliesOnlySuppliedFields) {
     config.eviction_low_watermark = 0.7;
     ASSERT_TRUE(alloc.Init(config));
 
-    ImmutableBucketAllocator::RuntimeTuning update;
+    ImmutableBucketAllocator::RuntimeTuningUpdate update;
     update.bucket_allocation_timeout_ms = 60000;
     auto previous = alloc.ApplyRuntimeTuning(update);
     ASSERT_TRUE(previous.has_value()) << toString(previous.error());
 
     // Only the supplied field moved.
-    EXPECT_EQ(previous->previous.bucket_allocation_timeout_ms.value_or(0),
-              25000);
+    EXPECT_EQ(previous->previous.bucket_allocation_timeout_ms, 25000);
     const auto tuning = alloc.GetRuntimeTuning();
-    EXPECT_EQ(tuning.bucket_allocation_timeout_ms.value_or(0), 60000);
-    EXPECT_EQ(tuning.eviction_check_interval_seconds.value_or(0), 5);
-    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark.value_or(0.0), 0.9);
-    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark.value_or(0.0), 0.7);
+    EXPECT_EQ(tuning.bucket_allocation_timeout_ms, 60000);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 5);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
     EXPECT_EQ(*tuning.ready_bucket_target, 0);
 }
 
@@ -3706,16 +3704,16 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningAppliesWatermarksAndInterval) {
     ImmutableBucketAllocator alloc;
     ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
 
-    ImmutableBucketAllocator::RuntimeTuning update;
+    ImmutableBucketAllocator::RuntimeTuningUpdate update;
     update.eviction_high_watermark = 0.8;
     update.eviction_low_watermark = 0.5;
     update.eviction_check_interval_seconds = 11;
     ASSERT_TRUE(alloc.ApplyRuntimeTuning(update).has_value());
 
     const auto tuning = alloc.GetRuntimeTuning();
-    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark.value_or(0.0), 0.8);
-    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark.value_or(0.0), 0.5);
-    EXPECT_EQ(tuning.eviction_check_interval_seconds.value_or(0), 11);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.8);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.5);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 11);
     // The eviction thread reads through the interface accessor, so it must see
     // the same value the tuning snapshot reports.
     EXPECT_EQ(alloc.GetEvictionCheckInterval(), std::chrono::seconds(11));
@@ -3727,7 +3725,7 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsOutOfRangeValues) {
     ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
 
     const auto expect_invalid = [&](auto configure) {
-        ImmutableBucketAllocator::RuntimeTuning update;
+        ImmutableBucketAllocator::RuntimeTuningUpdate update;
         configure(&update);
         auto result = alloc.ApplyRuntimeTuning(update);
         ASSERT_FALSE(result.has_value());
@@ -3756,10 +3754,10 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsOutOfRangeValues) {
 
     // A rejected update must not have changed anything.
     const auto tuning = alloc.GetRuntimeTuning();
-    EXPECT_EQ(tuning.bucket_allocation_timeout_ms.value_or(0), 25000);
-    EXPECT_EQ(tuning.eviction_check_interval_seconds.value_or(0), 1);
-    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark.value_or(0.0), 0.9);
-    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark.value_or(0.0), 0.7);
+    EXPECT_EQ(tuning.bucket_allocation_timeout_ms, 25000);
+    EXPECT_EQ(tuning.eviction_check_interval_seconds, 1);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
 }
 
 TEST(ImmutableBucketAllocatorTest, RuntimeTuningValidatesWatermarksTogether) {
@@ -3769,29 +3767,29 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningValidatesWatermarksTogether) {
 
     // Current: low 0.7, high 0.9. Raising low to the current high is invalid
     // even though the request itself only mentions low.
-    ImmutableBucketAllocator::RuntimeTuning equal_low;
+    ImmutableBucketAllocator::RuntimeTuningUpdate equal_low;
     equal_low.eviction_low_watermark = 0.9;
     auto equal_result = alloc.ApplyRuntimeTuning(equal_low);
     ASSERT_FALSE(equal_result.has_value());
     EXPECT_EQ(equal_result.error(), ErrorCode::INVALID_PARAMS);
 
-    ImmutableBucketAllocator::RuntimeTuning above_high;
+    ImmutableBucketAllocator::RuntimeTuningUpdate above_high;
     above_high.eviction_low_watermark = 0.95;
     EXPECT_FALSE(alloc.ApplyRuntimeTuning(above_high).has_value());
 
     // Lowering high below the current low is invalid for the same reason.
-    ImmutableBucketAllocator::RuntimeTuning below_low;
+    ImmutableBucketAllocator::RuntimeTuningUpdate below_low;
     below_low.eviction_high_watermark = 0.5;
     EXPECT_FALSE(alloc.ApplyRuntimeTuning(below_low).has_value());
 
     // Moving both together is accepted because the merged result is ordered.
-    ImmutableBucketAllocator::RuntimeTuning both;
+    ImmutableBucketAllocator::RuntimeTuningUpdate both;
     both.eviction_high_watermark = 0.5;
     both.eviction_low_watermark = 0.2;
     EXPECT_TRUE(alloc.ApplyRuntimeTuning(both).has_value());
     const auto tuning = alloc.GetRuntimeTuning();
-    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark.value_or(0.0), 0.5);
-    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark.value_or(0.0), 0.2);
+    EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.5);
+    EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.2);
 }
 
 TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsEnablingReadyPool) {
@@ -3802,16 +3800,16 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsEnablingReadyPool) {
     ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
     EXPECT_FALSE(alloc.HasBucketCreateWorkers());
 
-    ImmutableBucketAllocator::RuntimeTuning enable;
+    ImmutableBucketAllocator::RuntimeTuningUpdate enable;
     enable.ready_bucket_target = 4;
     auto result = alloc.ApplyRuntimeTuning(enable);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target.value_or(-1), 0);
+    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target, 0);
 
     // Keeping it at zero is no longer a supported runtime update: zero is a
     // startup-only setting that selects synchronous bucket creation.
-    ImmutableBucketAllocator::RuntimeTuning keep_zero;
+    ImmutableBucketAllocator::RuntimeTuningUpdate keep_zero;
     keep_zero.ready_bucket_target = 0;
     auto keep_zero_result = alloc.ApplyRuntimeTuning(keep_zero);
     ASSERT_FALSE(keep_zero_result.has_value());
@@ -3825,12 +3823,13 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsWhenAllocatorRetired) {
     auto replacement = alloc.RetireAndCreateReplacementAllocator();
     ASSERT_NE(replacement, nullptr);
 
-    ImmutableBucketAllocator::RuntimeTuning update;
+    ImmutableBucketAllocator::RuntimeTuningUpdate update;
     update.bucket_allocation_timeout_ms = 1000;
     auto result = alloc.ApplyRuntimeTuning(update);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
+
 TEST(ImmutableBucketAllocatorTest, RuntimeTuningReadyTargetWithUnlimitedMax) {
     TempDir tmp("bucket_tuning_unlimited_max");
     ImmutableBucketAllocator alloc;
@@ -3842,23 +3841,23 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningReadyTargetWithUnlimitedMax) {
 
     // max_bucket_count 0 means unlimited, so it must not cap the ready target.
     // Treating it as a numeric ceiling would reject every positive value.
-    EXPECT_EQ(alloc.SetMaxBucketCount(0).previous, 8);
-    ImmutableBucketAllocator::RuntimeTuning grow;
+    EXPECT_EQ(alloc.SetMaxBucketCount(0)->previous, 8);
+    ImmutableBucketAllocator::RuntimeTuningUpdate grow;
     grow.ready_bucket_target = 6;
     auto grown = alloc.ApplyRuntimeTuning(grow);
     ASSERT_TRUE(grown.has_value()) << toString(grown.error());
-    EXPECT_EQ(grown->current.ready_bucket_target.value_or(-1), 6);
+    EXPECT_EQ(grown->current.ready_bucket_target, 6);
 
     // A positive cap still bounds the ready target.
-    EXPECT_EQ(alloc.SetMaxBucketCount(4).previous, 0);
-    ImmutableBucketAllocator::RuntimeTuning too_large;
+    EXPECT_EQ(alloc.SetMaxBucketCount(4)->previous, 0);
+    ImmutableBucketAllocator::RuntimeTuningUpdate too_large;
     too_large.ready_bucket_target = 5;
     auto rejected = alloc.ApplyRuntimeTuning(too_large);
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
 
     // At the cap itself the update is accepted; only crossing it is rejected.
-    ImmutableBucketAllocator::RuntimeTuning at_cap;
+    ImmutableBucketAllocator::RuntimeTuningUpdate at_cap;
     at_cap.ready_bucket_target = 4;
     EXPECT_TRUE(alloc.ApplyRuntimeTuning(at_cap).has_value());
 }
@@ -3874,9 +3873,9 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningShrinksReadyPool) {
     config.bucket_create_concurrency = 1;
     ASSERT_TRUE(alloc.Init(config));
     ASSERT_TRUE(alloc.HasBucketCreateWorkers());
-    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target.value_or(-1), 2);
+    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target, 2);
 
-    ImmutableBucketAllocator::RuntimeTuning shrink;
+    ImmutableBucketAllocator::RuntimeTuningUpdate shrink;
     shrink.ready_bucket_target = 1;
     // Snapshot the on-disk footprint before shrinking so the assertion below
     // can tell "kept" apart from "deleted later in the background".
@@ -3885,9 +3884,9 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningShrinksReadyPool) {
 
     auto previous = alloc.ApplyRuntimeTuning(shrink);
     ASSERT_TRUE(previous.has_value()) << toString(previous.error());
-    EXPECT_EQ(previous->previous.ready_bucket_target.value_or(-1), 2);
-    EXPECT_EQ(previous->current.ready_bucket_target.value_or(-1), 1);
-    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target.value_or(-1), 1);
+    EXPECT_EQ(previous->previous.ready_bucket_target, 2);
+    EXPECT_EQ(previous->current.ready_bucket_target, 1);
+    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target, 1);
 
     // Shrinking the target must not delete anything. Both the in-memory bucket
     // count and the files on disk stay exactly as they were, which is what

@@ -206,9 +206,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * @brief Dynamically change the maximum number of buckets at runtime.
      *
      * A value of 0 means unlimited. The new limit takes effect on the next
-     * allocation: no new bucket is created once the count is reached. It does
-     * not force eviction of already-existing buckets, so it can be set below
-     * the current bucket count without immediate effect.
+     * allocation: no new bucket is created once the count is reached. If the
+     * existing bucket count exceeds a reduced limit, only excess ready buckets
+     * are detached for deletion; the ready target does not cause trimming.
      *
      * @return the previous max_bucket_count and any ready bucket IDs detached
      * for deletion. The files must be deleted after releasing allocator locks.
@@ -218,26 +218,28 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::vector<int64_t> removed_ready_bucket_ids;
     };
 
-    MaxBucketCountResult SetMaxBucketCount(int64_t new_max_bucket_count);
+    tl::expected<MaxBucketCountResult, ErrorCode> SetMaxBucketCount(
+        int64_t new_max_bucket_count);
 
     /** Delete files detached by SetMaxBucketCount, outside allocator locks. */
     void DeleteBucketFilesForRuntimeTuning(int64_t bucket_id);
 
-    /**
-     * @brief Runtime-tunable bucket allocator knobs.
-     *
-     * Every field is applied under mutex_. Allocation timeout is snapshotted
-     * at the start of each BatchAllocate; watermarks and the eviction interval
-     * affect the next maintenance decision. Ready-pool changes affect future
-     * bucket creation and allocation decisions. An in-flight preallocation is
-     * published or discarded using the target value observed when it completes.
-     */
-    struct RuntimeTuning {
+    /** Runtime update; an unset field keeps its current value. */
+    struct RuntimeTuningUpdate {
         std::optional<int64_t> ready_bucket_target;
         std::optional<int64_t> bucket_allocation_timeout_ms;
         std::optional<double> eviction_high_watermark;
         std::optional<double> eviction_low_watermark;
         std::optional<int64_t> eviction_check_interval_seconds;
+    };
+
+    /** Complete runtime tuning snapshot, read under mutex_. */
+    struct RuntimeTuning {
+        int64_t ready_bucket_target = 0;
+        int64_t bucket_allocation_timeout_ms = 0;
+        double eviction_high_watermark = 0.0;
+        double eviction_low_watermark = 0.0;
+        int64_t eviction_check_interval_seconds = 0;
     };
 
     /** Current values, read under mutex_. */
@@ -266,7 +268,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * On any rejection nothing is applied.
      */
     tl::expected<RuntimeTuningResult, ErrorCode> ApplyRuntimeTuning(
-        const RuntimeTuning& update);
+        const RuntimeTuningUpdate& update, std::string* error_message = nullptr);
 
     /** True when background bucket creation workers exist. */
     bool HasBucketCreateWorkers() const {
@@ -621,7 +623,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     tl::expected<BucketPtr, ErrorCode> EnsureActiveBucket(
         std::unique_lock<std::mutex>& lock, uint64_t required,
         std::chrono::steady_clock::time_point deadline,
-        uint64_t allocation_alignment = 0, int64_t batch_timeout_ms = 0);
+        uint64_t allocation_alignment, int64_t batch_timeout_ms);
 
     void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
     void RemoveFromLruLocked(int64_t bucket_id);

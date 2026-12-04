@@ -180,19 +180,22 @@ class MasterService {
     }
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
 
-    /**
-     * @brief Runtime-tunable DFS bucket allocator knobs.
-     *
-     * Every field is optional; an unset field keeps its current value. Fields
-     * are validated together (low < high watermark) before any of them is
-     * applied, so a rejected request leaves the allocator untouched.
-     */
-    struct DfsBucketTuning {
+    /** Runtime update; an unset field keeps its current value. */
+    struct DfsBucketTuningUpdate {
         std::optional<int64_t> ready_bucket_count;
         std::optional<int64_t> bucket_allocation_timeout_ms;
         std::optional<double> eviction_high_watermark;
         std::optional<double> eviction_low_watermark;
         std::optional<int64_t> eviction_check_interval_seconds;
+    };
+
+    /** Complete snapshot of the tunable values. */
+    struct DfsBucketTuning {
+        int64_t ready_bucket_count = 0;
+        int64_t bucket_allocation_timeout_ms = 0;
+        double eviction_high_watermark = 0.0;
+        double eviction_low_watermark = 0.0;
+        int64_t eviction_check_interval_seconds = 0;
     };
 
     /** Snapshot of the tunable values, or a mode/status availability error. */
@@ -210,7 +213,9 @@ class MasterService {
      * after the update; a rejected update leaves the allocator unchanged.
      */
     tl::expected<DfsBucketTuningResult, ErrorCode> SetDfsBucketTuning(
-        const DfsBucketTuning& update);
+        const DfsBucketTuningUpdate& update);
+
+    std::string GetLastDfsBucketTuningError() const;
 
     /**
      * @brief Whether runtime ready_bucket_count changes can take effect.
@@ -1884,6 +1889,7 @@ class MasterService {
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
     std::mutex dfs_runtime_tuning_mutex_;
+    static thread_local std::string dfs_last_tuning_error_;
     std::optional<DfsBucketTuning> dfs_runtime_tuning_;
     // Set by the admin max_bucket_count endpoint. Replayed onto a rebuilt
     // allocator so a root replacement does not silently restore the startup

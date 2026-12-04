@@ -2169,8 +2169,12 @@ WrappedMasterService::GetDfsBucketTuning() const {
 
 tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
 WrappedMasterService::SetDfsBucketTuning(
-    const MasterService::DfsBucketTuning& update) {
+    const MasterService::DfsBucketTuningUpdate& update) {
     return master_service_.SetDfsBucketTuning(update);
+}
+
+std::string WrappedMasterService::GetLastDfsBucketTuningError() const {
+    return master_service_.GetLastDfsBucketTuningError();
 }
 
 bool WrappedMasterService::UsesDfsBucketCreateWorkers() const {

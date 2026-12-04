@@ -1844,15 +1844,12 @@ HttpDfsBucketTuningResponse ToWireTuning(
     const MasterService::DfsBucketTuning& tuning,
     bool ready_bucket_count_dynamic_mutable) {
     HttpDfsBucketTuningResponse response;
-    response.ready_bucket_count = tuning.ready_bucket_count.value_or(0);
-    response.bucket_allocation_timeout_ms =
-        tuning.bucket_allocation_timeout_ms.value_or(0);
-    response.eviction_high_watermark =
-        tuning.eviction_high_watermark.value_or(0.0);
-    response.eviction_low_watermark =
-        tuning.eviction_low_watermark.value_or(0.0);
+    response.ready_bucket_count = tuning.ready_bucket_count;
+    response.bucket_allocation_timeout_ms = tuning.bucket_allocation_timeout_ms;
+    response.eviction_high_watermark = tuning.eviction_high_watermark;
+    response.eviction_low_watermark = tuning.eviction_low_watermark;
     response.eviction_check_interval_seconds =
-        tuning.eviction_check_interval_seconds.value_or(0);
+        tuning.eviction_check_interval_seconds;
     response.ready_bucket_count_dynamic_mutable =
         ready_bucket_count_dynamic_mutable;
     return response;
@@ -1884,7 +1881,7 @@ void MasterAdminServer::HandleSetDfsBucketTuning(
         return;
     }
 
-    MasterService::DfsBucketTuning update;
+    MasterService::DfsBucketTuningUpdate update;
     update.ready_bucket_count = body_result->ready_bucket_count;
     update.bucket_allocation_timeout_ms =
         body_result->bucket_allocation_timeout_ms;
@@ -1896,19 +1893,10 @@ void MasterAdminServer::HandleSetDfsBucketTuning(
     WithActiveService(resp, [&](auto service) {
         auto result = service->SetDfsBucketTuning(update);
         if (!result.has_value()) {
-            std::string message =
-                "DFS bucket tuning update was rejected: " +
-                toString(result.error());
-            if (result.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_MODE &&
-                update.ready_bucket_count.has_value()) {
-                message +=
-                    "; ready_bucket_count requires active bucket creation "
-                    "workers and must be positive";
-            } else if (result.error() == ErrorCode::INVALID_PARAMS) {
-                message +=
-                    "; check parameter ranges, max_bucket_count, and "
-                    "ensure eviction_low_watermark is less than "
-                    "eviction_high_watermark";
+            std::string message = service->GetLastDfsBucketTuningError();
+            if (message.empty()) {
+                message = "DFS bucket tuning update was rejected: " +
+                          toString(result.error());
             }
             WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
                                result.error(), std::move(message));

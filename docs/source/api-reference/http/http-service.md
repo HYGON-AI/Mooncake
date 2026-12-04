@@ -624,8 +624,10 @@ is false.
 The GET response is a status document, not a PUT request body: omit the
 `success` and `ready_bucket_count_dynamic_mutable` response-only fields when
 constructing a PUT request. If `max_bucket_count` is reduced separately, the
-current ready bucket count can temporarily exceed the new max until existing
-ready buckets are consumed; this endpoint does not proactively delete them.
+allocator immediately removes ready buckets beyond its effective capacity target
+and schedules their files for deletion. The ready target itself can remain above
+the new max; supplying that unchanged target in a later PUT is rejected until the
+max is increased.
 
 `ready_bucket_count` cannot be changed to zero through this endpoint. Zero is
 a startup-only mode that uses synchronous bucket creation. A positive target can
