@@ -6,6 +6,7 @@
 #include "random.h"
 #include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/dfs_log_limiter.h"
+#include "storage/distributed/dfs_mount_health.h"
 #include "storage/distributed/dfs_filesystem.h"
 #include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/dfs_read_probe.h"
@@ -40,6 +41,16 @@ class DfsIdentityRootFd {
    private:
     int fd_;
 };
+
+// Identity publication must still target the mount that was validated by fd.
+// This also detects bind mounts whose device numbers and filesystem types match.
+bool DfsRootMountMatches(const std::string& root, int root_fd) {
+    const auto pinned = ReadDfsMountInfo(root_fd);
+    const DfsIdentityRootFd current(root);
+    if (pinned.mount_id.empty() || current.get() < 0) return false;
+    const auto resolved = ReadDfsMountInfo(current.get());
+    return pinned.mount_id == resolved.mount_id;
+}
 
 enum class DfsRootFileStatus {
     kMatch,
@@ -370,22 +381,17 @@ bool MasterService::ValidateDfsRootFilesystem(const std::string& root,
         DfsAllocatorType::BUCKET) {
         return true;
     }
-    const auto actual = root_fd >= 0 ? ReadDfsFilesystemType(root_fd)
-                                     : ReadDfsFilesystemType(root);
-    const char* configured = std::getenv("MOONCAKE_DFS_ALLOWED_FS_TYPES");
-    const std::string allowed = configured ? configured : "storage,kingstorage";
-    std::istringstream types(allowed);
-    std::string type;
-    while (!actual.empty() && std::getline(types, type, ',')) {
-        const auto begin = type.find_first_not_of(" \t\r\n");
-        if (begin == std::string::npos) continue;
-        const auto end = type.find_last_not_of(" \t\r\n");
-        if (type.substr(begin, end - begin + 1) == actual) return true;
+    if (root_fd < 0) {
+        const DfsIdentityRootFd opened(root);
+        return opened.get() >= 0 &&
+               ValidateDfsRootFilesystem(root, opened.get());
     }
+    const auto result = CheckDfsMount(root, root_fd);
+    if (result.status == DfsMountStatus::kPresent) return true;
     static DfsLogLimiter log_limiter;
     if (auto suppressed = log_limiter.ShouldLog()) {
-        LOG(ERROR) << "DFS root filesystem is not allowed, root=" << root
-                   << ", fstype=" << actual << ", allowed_fstypes=" << allowed
+        LOG(ERROR) << "DFS mount validation failed, root=" << root
+                   << ", reason=" << result.reason
                    << ", suppressed=" << *suppressed;
     }
     return false;
@@ -401,9 +407,11 @@ bool MasterService::PublishDfsRootIdentity(const std::string& root,
     if (dfs_root_identity_before_publish_hook_) {
         dfs_root_identity_before_publish_hook_();
     }
+    if (!DfsRootMountMatches(root, root_fd.get())) return false;
     // Pin only this identity operation; allocator I/O keeps its existing paths.
     return PublishExpectedDfsRootFile(root, kDfsRootIdentityFileName, identity,
                                       root_fd.get()) &&
+           DfsRootMountMatches(root, root_fd.get()) &&
            ValidateDfsRootFilesystem(root) &&
            ReadExpectedDfsRootFile(path, identity) == DfsRootFileStatus::kMatch;
 }
@@ -1220,8 +1228,10 @@ bool MasterService::PrepareDfsRootForInitialization(
             dfs_root_identity_before_publish_hook_();
         }
         if (!root_allowed ||
+            !DfsRootMountMatches(dfs_config.fsdir, root_fd.get()) ||
             !EnsureDfsRootIdentity(dfs_config.fsdir, cluster_id_,
                                    dfs_root_identity_, root_fd.get()) ||
+            !DfsRootMountMatches(dfs_config.fsdir, root_fd.get()) ||
             !ValidateDfsRootFilesystem(dfs_config.fsdir) ||
             ReadExpectedDfsRootFile(
                 dfs_config.fsdir + "/" + kDfsRootIdentityFileName,

@@ -25,6 +25,7 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     storage/distributed/distributed_storage_backend.cpp
     l4/distributed_storage_backend_l4.cpp
     storage/distributed/posix_fs_adapter.cpp
+    storage/distributed/dfs_mount_health.cpp
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
     storage/distributed/kvcs/kvcs_capi_driver.cpp

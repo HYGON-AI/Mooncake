@@ -6053,6 +6053,76 @@ TEST_F(MasterServiceTest, DfsIdentityPublicationStaysOnOpenedDirectory) {
     }
 }
 
+TEST_F(MasterServiceTest, DfsIdentityPublicationRejectsPathOnDifferentMount) {
+    if (!std::filesystem::is_directory("/dev/shm"))
+        GTEST_SKIP() << "Requires a second mount at /dev/shm";
+    for (const bool initialization : {false, true}) {
+        SCOPED_TRACE(initialization);
+        const auto root = MakeDfsTestRoot("identity_mount_service");
+        const auto candidate = MakeDfsTestRoot("identity_mount_candidate");
+        const auto saved = candidate + "_saved";
+        const auto other =
+            "/dev/shm/mooncake_identity_mount_" + UuidToString(generate_uuid());
+        ASSERT_TRUE(std::filesystem::create_directory(other));
+        const int original_fd =
+            ::open(candidate.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        const int other_fd =
+            ::open(other.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        ASSERT_GE(original_fd, 0);
+        ASSERT_GE(other_fd, 0);
+        const auto original_mount = ReadDfsMountInfo(original_fd);
+        const auto other_mount = ReadDfsMountInfo(other_fd);
+        ::close(original_fd);
+        ::close(other_fd);
+        ASSERT_FALSE(original_mount.mount_id.empty());
+        ASSERT_FALSE(other_mount.mount_id.empty());
+        if (original_mount.mount_id == other_mount.mount_id) {
+            std::filesystem::remove_all(root);
+            std::filesystem::remove_all(candidate);
+            std::filesystem::remove_all(other);
+            GTEST_SKIP() << "Requires two different mounts";
+        }
+        ScopedBucketDfsEnv env(root, "1048576", "16");
+        {
+            MasterService service;
+            const auto storage = service.GetStorageConfig();
+            ASSERT_TRUE(storage);
+            ASSERT_FALSE(storage->dfs_root_identity.empty());
+            // Permit both types so only the mount-ID mismatch can reject this.
+            const auto allowed =
+                original_mount.fs_type + "," + other_mount.fs_type;
+            ScopedEnvVar allow_both("MOONCAKE_DFS_ALLOWED_FS_TYPES",
+                                    allowed.c_str());
+            bool switched = false;
+            MasterServiceTestPeer::SetDfsIdentityBeforePublishHook(
+                service, [&] {
+                    std::filesystem::rename(candidate, saved);
+                    std::filesystem::create_directory_symlink(other, candidate);
+                    switched = true;
+                });
+            if (initialization) {
+                auto config = DistributedStorageConfig::FromEnvironment();
+                config.fsdir = candidate;
+                EXPECT_FALSE(
+                    MasterServiceTestPeer::PrepareDfsRootForInitialization(
+                        service, config));
+            } else {
+                EXPECT_FALSE(MasterServiceTestPeer::PublishDfsRootIdentity(
+                    service, candidate, storage->dfs_root_identity));
+            }
+            MasterServiceTestPeer::SetDfsIdentityBeforePublishHook(service, {});
+            ASSERT_TRUE(switched);
+            // Reject before creating either the identity or temporary files.
+            EXPECT_TRUE(std::filesystem::is_empty(saved));
+            EXPECT_TRUE(std::filesystem::is_empty(other));
+        }
+        std::filesystem::remove_all(root);
+        std::filesystem::remove_all(candidate);
+        std::filesystem::remove_all(saved);
+        std::filesystem::remove_all(other);
+    }
+}
+
 TEST_F(MasterServiceTest, DfsFilesystemTypeUsesOpenedMountAfterSymlinkChange) {
     const auto root = MakeDfsTestRoot("identity_fd_mount");
     const auto other =
@@ -6062,13 +6132,19 @@ TEST_F(MasterServiceTest, DfsFilesystemTypeUsesOpenedMountAfterSymlinkChange) {
     std::filesystem::create_directory_symlink(root, link);
     const int fd = ::open(link.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     ASSERT_GE(fd, 0);
+    const auto original_mount = ReadDfsMountInfo(fd);
+    EXPECT_FALSE(original_mount.mount_id.empty());
+    EXPECT_FALSE(original_mount.source.empty());
     const auto original_type = ReadDfsFilesystemType(fd);
+    EXPECT_EQ(original_mount.fs_type, original_type);
     const auto other_type = ReadDfsFilesystemType(other);
     EXPECT_FALSE(original_type.empty());
     EXPECT_FALSE(other_type.empty());
     std::filesystem::remove(link);
     std::filesystem::create_directory_symlink(other, link);
     EXPECT_EQ(ReadDfsFilesystemType(fd), original_type);
+    EXPECT_EQ(ReadDfsMountInfo(fd).mount_id, original_mount.mount_id);
+    EXPECT_EQ(ReadDfsMountInfo(fd).source, original_mount.source);
     EXPECT_EQ(ReadDfsFilesystemType(link), other_type);
     EXPECT_TRUE(ReadDfsFilesystemType(-1).empty());
     EXPECT_EQ(::close(fd), 0);

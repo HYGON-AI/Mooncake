@@ -10,7 +10,31 @@
 
 namespace mooncake {
 
-inline std::string ReadDfsFilesystemType(int root_fd) {
+struct DfsMountInfo {
+    std::string mount_id;
+    std::string fs_type;
+    std::string source;
+};
+
+inline std::string DecodeDfsMountField(const std::string& value) {
+    std::string result;
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (value[i] == '\\' && i + 3 < value.size() &&
+            value[i + 1] >= '0' && value[i + 1] <= '7' &&
+            value[i + 2] >= '0' && value[i + 2] <= '7' &&
+            value[i + 3] >= '0' && value[i + 3] <= '7') {
+            result += static_cast<char>((value[i + 1] - '0') * 64 +
+                                        (value[i + 2] - '0') * 8 +
+                                        value[i + 3] - '0');
+            i += 3;
+        } else {
+            result += value[i];
+        }
+    }
+    return result;
+}
+
+inline DfsMountInfo ReadDfsMountInfo(int root_fd) {
     struct stat st{};
     if (::fstat(root_fd, &st) != 0 || !S_ISDIR(st.st_mode)) return {};
     // Identify the opened mount, not whatever the pathname resolves to now.
@@ -33,11 +57,18 @@ inline std::string ReadDfsFilesystemType(int root_fd) {
         if (!(row >> field) || field != mount_id) continue;
         while (row >> field) {
             if (field == "-") {
-                return row >> field ? field : std::string{};
+                std::string type, source;
+                if (!(row >> type >> source)) return {};
+                return {mount_id, DecodeDfsMountField(type),
+                        DecodeDfsMountField(source)};
             }
         }
     }
     return {};
+}
+
+inline std::string ReadDfsFilesystemType(int root_fd) {
+    return ReadDfsMountInfo(root_fd).fs_type;
 }
 
 inline std::string ReadDfsFilesystemType(const std::string& root) {

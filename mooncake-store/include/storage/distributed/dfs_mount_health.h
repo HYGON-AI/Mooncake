@@ -1,0 +1,25 @@
+#pragma once
+
+#include <string>
+
+namespace mooncake {
+
+enum class DfsMountStatus { kPresent, kMissing, kError };
+
+struct DfsMountCheckResult {
+    DfsMountStatus status;
+    std::string reason;
+};
+
+// Fresh inspection on every call; no mount or proc records are cached.
+// With root_fd, identify exactly that mount by its mnt_id. Otherwise select the
+// deepest ancestor in mounts_path (last record wins for the same mount point).
+// Vendor filesystems require /proc/storage evidence for that mount's source;
+// all other filesystems use the exact type allowlist. Ancestors cannot supply
+// evidence for a nested mount. Proc paths are injectable for tests.
+DfsMountCheckResult CheckDfsMount(
+    const std::string& root, int root_fd = -1,
+    const std::string& mounts_path = "/proc/mounts",
+    const std::string& storage_path = "/proc/storage");
+
+}  // namespace mooncake

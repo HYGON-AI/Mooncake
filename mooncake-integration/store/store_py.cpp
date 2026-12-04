@@ -22,6 +22,7 @@
 #include "ssd_register_client.h"
 #include "read_layout.h"
 #include "read_plan.h"
+#include "storage/distributed/dfs_mount_health.h"
 #include "version.h"
 #include "device/accelerator_registry.h"
 #include "device/cuda_ipc_buffer.h"
@@ -2168,6 +2169,20 @@ class MooncakeDistributedNoFRegisterPyWrapper {
 };
 
 PYBIND11_MODULE(_store, m) {
+    m.def(
+        "check_dfs_mount",
+        [](const std::string& root) {
+            const auto result = mooncake::CheckDfsMount(root);
+            const char* status = "ERROR";
+            if (result.status == mooncake::DfsMountStatus::kPresent)
+                status = "PRESENT";
+            else if (result.status == mooncake::DfsMountStatus::kMissing)
+                status = "MISSING";
+            return std::make_pair(std::string(status), result.reason);
+        },
+        py::arg("root"),
+        py::call_guard<py::gil_scoped_release>(),
+        "Inspect DFS mount health using the same rules as the master.");
     using mooncake::ReadKeyMapping;
     using mooncake::ReadLayoutComponent;
     using mooncake::ReadLayoutDescriptor;

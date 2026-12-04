@@ -83,6 +83,7 @@ if(NOT WIN32)
     COMMAND extension_loader_absent_test --gtest_filter=*.MissingLibraryFallsBackCleanly)
 endif()
 add_store_test(dfs_probe_gc_test dfs_probe_gc_test.cpp)
+add_store_test(dfs_mount_health_test dfs_mount_health_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
