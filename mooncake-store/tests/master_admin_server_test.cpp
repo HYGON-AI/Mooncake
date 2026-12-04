@@ -24,6 +24,7 @@
 #include "common/network.h"
 #include "ha/ha_types.h"
 #include "master_admin_service.h"
+#include "storage/distributed/dfs_filesystem.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
 #include "rpc_service.h"
@@ -2089,6 +2090,8 @@ class DfsBucketTuningAdminTest : public MasterAdminServerTest {
             std::make_unique<ScopedEnvVar>("MOONCAKE_DFS_FS_ADAPTER", "posix");
         root_dir_ =
             std::make_unique<ScopedEnvVar>("MOONCAKE_DFS_ROOT_DIR", root_);
+        allowed_fs_types_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_ALLOWED_FS_TYPES", ReadDfsFilesystemType(root_));
         bucket_capacity_ = std::make_unique<ScopedEnvVar>(
             "MOONCAKE_DFS_BUCKET_CAPACITY", "16777216");
         allocation_timeout_ = std::make_unique<ScopedEnvVar>(
@@ -2125,6 +2128,7 @@ class DfsBucketTuningAdminTest : public MasterAdminServerTest {
         max_bucket_count_.reset();
         bucket_capacity_.reset();
         allocation_timeout_.reset();
+        allowed_fs_types_.reset();
         root_dir_.reset();
         fs_adapter_.reset();
         allocator_type_.reset();
@@ -2138,6 +2142,7 @@ class DfsBucketTuningAdminTest : public MasterAdminServerTest {
     std::unique_ptr<ScopedEnvVar> allocator_type_;
     std::unique_ptr<ScopedEnvVar> fs_adapter_;
     std::unique_ptr<ScopedEnvVar> root_dir_;
+    std::unique_ptr<ScopedEnvVar> allowed_fs_types_;
     std::unique_ptr<ScopedEnvVar> bucket_capacity_;
     std::unique_ptr<ScopedEnvVar> allocation_timeout_;
     std::unique_ptr<ScopedEnvVar> max_bucket_count_;
