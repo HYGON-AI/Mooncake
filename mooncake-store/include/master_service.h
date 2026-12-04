@@ -196,13 +196,18 @@ class MasterService {
     /** Snapshot of the tunable values, or UNAVAILABLE_IN_CURRENT_MODE. */
     tl::expected<DfsBucketTuning, ErrorCode> GetDfsBucketTuning() const;
 
+    struct DfsBucketTuningResult {
+        DfsBucketTuning previous;
+        DfsBucketTuning current;
+    };
+
     /**
      * @brief Apply a partial tuning update to the bucket allocator.
      *
      * Only valid in BUCKET mode. Returns the values in effect before the call
      * on success, and leaves the allocator unchanged on any validation error.
      */
-    tl::expected<DfsBucketTuning, ErrorCode> SetDfsBucketTuning(
+    tl::expected<DfsBucketTuningResult, ErrorCode> SetDfsBucketTuning(
         const DfsBucketTuning& update);
 
     /**
@@ -1876,10 +1881,14 @@ class MasterService {
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
+    std::mutex dfs_runtime_tuning_mutex_;
+    std::optional<DfsBucketTuning> dfs_runtime_tuning_;
+
     // Eviction thread related members
     std::thread eviction_thread_;
     std::thread dfs_eviction_thread_;
     std::atomic<bool> eviction_running_{false};
+    std::atomic<bool> dfs_eviction_tuning_changed_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
 

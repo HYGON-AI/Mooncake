@@ -8,6 +8,7 @@
 #include <map>
 #include <sstream>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -37,6 +38,9 @@ namespace mooncake {
 const uint64_t kMetricReportIntervalSeconds = 10;
 
 namespace {
+
+constexpr int64_t kMaxDfsBucketAllocationTimeoutMs = 10 * 60 * 1000;
+constexpr int64_t kMaxDfsEvictionIntervalSeconds = 60 * 60;
 
 std::string AppendMetricSections(std::string primary, std::string secondary) {
     if (!primary.empty() && primary.back() != '\n') {
@@ -461,6 +465,26 @@ ParseDfsBucketTuningBody(coro_http::coro_http_request& req) {
         return tl::make_unexpected(
             "request body is required; supply at least one tunable field");
     }
+    Json::CharReaderBuilder builder;
+    builder["rejectDupKeys"] = true;
+    builder["failIfExtra"] = true;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    Json::Value json;
+    std::string errors;
+    if (!reader->parse(body.data(), body.data() + body.size(), &json,
+                       &errors) ||
+        !json.isObject()) {
+        return tl::make_unexpected("Invalid JSON body: " + errors);
+    }
+    static const std::unordered_set<std::string> allowed_fields = {
+        "ready_bucket_count", "bucket_allocation_timeout_ms",
+        "eviction_high_watermark", "eviction_low_watermark",
+        "eviction_check_interval_seconds"};
+    for (const auto& name : json.getMemberNames()) {
+        if (!allowed_fields.contains(name)) {
+            return tl::make_unexpected("Unknown field: " + name);
+        }
+    }
     try {
         struct_json::from_json(request, body);
     } catch (const std::exception& e) {
@@ -479,18 +503,22 @@ ParseDfsBucketTuningBody(coro_http::coro_http_request& req) {
             "eviction_check_interval_seconds is required");
     }
     if (request.ready_bucket_count.has_value() &&
-        *request.ready_bucket_count < 0) {
-        return tl::make_unexpected("ready_bucket_count must be >= 0");
+        *request.ready_bucket_count <= 0) {
+        return tl::make_unexpected("ready_bucket_count must be positive (>0)");
     }
     if (request.bucket_allocation_timeout_ms.has_value() &&
-        *request.bucket_allocation_timeout_ms <= 0) {
+        (*request.bucket_allocation_timeout_ms <= 0 ||
+         *request.bucket_allocation_timeout_ms >
+             kMaxDfsBucketAllocationTimeoutMs)) {
         return tl::make_unexpected(
-            "bucket_allocation_timeout_ms must be positive (>0)");
+            "bucket_allocation_timeout_ms must be in (0, 600000]");
     }
     if (request.eviction_check_interval_seconds.has_value() &&
-        *request.eviction_check_interval_seconds <= 0) {
+        (*request.eviction_check_interval_seconds <= 0 ||
+         *request.eviction_check_interval_seconds >
+             kMaxDfsEvictionIntervalSeconds)) {
         return tl::make_unexpected(
-            "eviction_check_interval_seconds must be positive (>0)");
+            "eviction_check_interval_seconds must be in (0, 3600]");
     }
     const auto valid_watermark = [](double value) {
         return value >= 0.0 && value <= 1.0;
@@ -1866,22 +1894,29 @@ void MasterAdminServer::HandleSetDfsBucketTuning(
         body_result->eviction_check_interval_seconds;
 
     WithActiveService(resp, [&](auto service) {
-        auto previous = service->SetDfsBucketTuning(update);
-        if (!previous.has_value()) {
-            WriteErrorResponse(resp, ErrorCodeToHttpStatus(previous.error()),
-                               previous.error());
-            return;
-        }
-        auto current = service->GetDfsBucketTuning();
-        if (!current.has_value()) {
-            WriteErrorResponse(resp, ErrorCodeToHttpStatus(current.error()),
-                               current.error());
+        auto result = service->SetDfsBucketTuning(update);
+        if (!result.has_value()) {
+            std::string message =
+                "DFS bucket tuning update was rejected: " +
+                toString(result.error());
+            if (result.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_MODE &&
+                update.ready_bucket_count.has_value()) {
+                message +=
+                    "; ready_bucket_count requires active bucket creation "
+                    "workers and must be positive";
+            } else if (result.error() == ErrorCode::INVALID_PARAMS) {
+                message +=
+                    "; check ranges and ensure eviction_low_watermark is "
+                    "less than eviction_high_watermark";
+            }
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error(), std::move(message));
             return;
         }
         const bool ready_mutable = service->UsesDfsBucketCreateWorkers();
         HttpDfsBucketTuningUpdateResponse response;
-        response.old_value = ToWireTuning(previous.value(), ready_mutable);
-        response.new_value = ToWireTuning(current.value(), ready_mutable);
+        response.old_value = ToWireTuning(result->previous, ready_mutable);
+        response.new_value = ToWireTuning(result->current, ready_mutable);
         WriteJsonResponse(resp, coro_http::status_type::ok, response);
     });
 }

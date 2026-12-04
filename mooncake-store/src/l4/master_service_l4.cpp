@@ -643,6 +643,33 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             return false;
         }
         auto config = DistributedStorageConfig::FromEnvironment();
+        std::optional<DfsBucketTuning> runtime_tuning;
+        {
+            std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
+            runtime_tuning = dfs_runtime_tuning_;
+        }
+        if (runtime_tuning) {
+            if (runtime_tuning->ready_bucket_count) {
+                config.ready_bucket_target =
+                    *runtime_tuning->ready_bucket_count;
+            }
+            if (runtime_tuning->bucket_allocation_timeout_ms) {
+                config.bucket_allocation_timeout_ms =
+                    *runtime_tuning->bucket_allocation_timeout_ms;
+            }
+            if (runtime_tuning->eviction_high_watermark) {
+                config.eviction_high_watermark =
+                    *runtime_tuning->eviction_high_watermark;
+            }
+            if (runtime_tuning->eviction_low_watermark) {
+                config.eviction_low_watermark =
+                    *runtime_tuning->eviction_low_watermark;
+            }
+            if (runtime_tuning->eviction_check_interval_seconds) {
+                config.eviction_check_interval = std::chrono::seconds(
+                    *runtime_tuning->eviction_check_interval_seconds);
+            }
+        }
         if (config.allocator_type != DfsAllocatorType::BUCKET ||
             config.fsdir != root) {
             LOG(ERROR) << "DFS configuration changed during root recovery, "
@@ -972,8 +999,8 @@ tl::expected<uint8_t, ErrorCode> MasterService::SetDfsFilterMode(
 
 tl::expected<MasterService::DfsBucketTuning, ErrorCode>
 MasterService::GetDfsBucketTuning() const {
-    if (!bucket_allocator_) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    if (!bucket_allocator_ || !bucket_allocator_->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const auto current = bucket_allocator_->GetRuntimeTuning();
     DfsBucketTuning tuning;
@@ -986,10 +1013,10 @@ MasterService::GetDfsBucketTuning() const {
     return tuning;
 }
 
-tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
 MasterService::SetDfsBucketTuning(const DfsBucketTuning& update) {
-    if (!bucket_allocator_) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    if (!bucket_allocator_ || !bucket_allocator_->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     ImmutableBucketAllocator::RuntimeTuning allocator_update;
     allocator_update.ready_bucket_target = update.ready_bucket_count;
@@ -1000,18 +1027,49 @@ MasterService::SetDfsBucketTuning(const DfsBucketTuning& update) {
     allocator_update.eviction_check_interval_seconds =
         update.eviction_check_interval_seconds;
 
-    auto previous = bucket_allocator_->ApplyRuntimeTuning(allocator_update);
-    if (!previous) return tl::make_unexpected(previous.error());
+    auto result = bucket_allocator_->ApplyRuntimeTuning(allocator_update);
+    if (!result) return tl::make_unexpected(result.error());
+    if (update.eviction_check_interval_seconds.has_value()) {
+        dfs_eviction_tuning_changed_.store(true, std::memory_order_release);
+    }
 
-    DfsBucketTuning old_tuning;
-    old_tuning.ready_bucket_count = previous->ready_bucket_target;
-    old_tuning.bucket_allocation_timeout_ms =
-        previous->bucket_allocation_timeout_ms;
-    old_tuning.eviction_high_watermark = previous->eviction_high_watermark;
-    old_tuning.eviction_low_watermark = previous->eviction_low_watermark;
-    old_tuning.eviction_check_interval_seconds =
-        previous->eviction_check_interval_seconds;
-    return old_tuning;
+    DfsBucketTuningResult tuning_result;
+    {
+        std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
+        if (!dfs_runtime_tuning_) dfs_runtime_tuning_ = DfsBucketTuning{};
+        auto& persisted = *dfs_runtime_tuning_;
+        persisted.ready_bucket_count = result->current.ready_bucket_target;
+        persisted.bucket_allocation_timeout_ms =
+            result->current.bucket_allocation_timeout_ms;
+        persisted.eviction_high_watermark =
+            result->current.eviction_high_watermark;
+        persisted.eviction_low_watermark =
+            result->current.eviction_low_watermark;
+        persisted.eviction_check_interval_seconds =
+            result->current.eviction_check_interval_seconds;
+    }
+
+    tuning_result.previous.ready_bucket_count =
+        result->previous.ready_bucket_target;
+    tuning_result.previous.bucket_allocation_timeout_ms =
+        result->previous.bucket_allocation_timeout_ms;
+    tuning_result.previous.eviction_high_watermark =
+        result->previous.eviction_high_watermark;
+    tuning_result.previous.eviction_low_watermark =
+        result->previous.eviction_low_watermark;
+    tuning_result.previous.eviction_check_interval_seconds =
+        result->previous.eviction_check_interval_seconds;
+    tuning_result.current.ready_bucket_count =
+        result->current.ready_bucket_target;
+    tuning_result.current.bucket_allocation_timeout_ms =
+        result->current.bucket_allocation_timeout_ms;
+    tuning_result.current.eviction_high_watermark =
+        result->current.eviction_high_watermark;
+    tuning_result.current.eviction_low_watermark =
+        result->current.eviction_low_watermark;
+    tuning_result.current.eviction_check_interval_seconds =
+        result->current.eviction_check_interval_seconds;
+    return tuning_result;
 }
 
 bool MasterService::UsesDfsBucketCreateWorkers() const {

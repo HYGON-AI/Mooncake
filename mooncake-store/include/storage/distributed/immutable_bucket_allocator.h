@@ -217,9 +217,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     /**
      * @brief Runtime-tunable bucket allocator knobs.
      *
-     * Every field is applied under mutex_ and only affects work that starts
-     * after the call, so in-flight allocations, evictions and bucket creations
-     * finish under the value they began with.
+     * Every field is applied under mutex_. Allocation timeout is snapshotted
+     * at the start of each BatchAllocate; watermarks and the eviction interval
+     * affect the next maintenance decision. Ready-pool changes affect future
+     * bucket creation and allocation decisions, while already-running bucket
+     * creation work may finish under the target it observed earlier.
      */
     struct RuntimeTuning {
         std::optional<int64_t> ready_bucket_target;
@@ -232,6 +234,11 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     /** Current values, read under mutex_. */
     RuntimeTuning GetRuntimeTuning() const;
 
+    struct RuntimeTuningResult {
+        RuntimeTuning previous;
+        RuntimeTuning current;
+    };
+
     /**
      * @brief Apply a partial runtime tuning update.
      *
@@ -242,12 +249,13 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * when the merged watermarks do not satisfy 0 <= low < high <= 1 — the
      * merge is what makes a request touching only one side safe.
      * Rejected with UNAVAILABLE_IN_CURRENT_MODE when ready_bucket_target would
-     * go from 0 to positive while no creation workers exist: nothing would
-     * refill the ready pool and every allocation would wait out its deadline.
-     *
+     * be positive while no creation workers exist, or with
+     * UNAVAILABLE_IN_CURRENT_STATUS while the allocator is not initialized:
+     * nothing would refill the ready pool and every allocation would wait out
+     * its deadline.     *
      * On any rejection nothing is applied.
      */
-    tl::expected<RuntimeTuning, ErrorCode> ApplyRuntimeTuning(
+    tl::expected<RuntimeTuningResult, ErrorCode> ApplyRuntimeTuning(
         const RuntimeTuning& update);
 
     /** True when background bucket creation workers exist. */
@@ -642,6 +650,9 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::unique_ptr<FileSystemAdapter> fs_adapter_;
 
     uint64_t bucket_capacity_ = 0;
+    static constexpr int64_t kMaxRuntimeBucketAllocationTimeoutMs =
+        10 * 60 * 1000;
+    static constexpr int64_t kMaxRuntimeEvictionIntervalSeconds = 60 * 60;
     uint64_t alignment_ = 4096;
     // Batch boundary reported by the private extension and validated against the
     // bucket geometry at Init(). Zero keeps the baseline per-key layout.

@@ -2167,7 +2167,7 @@ WrappedMasterService::GetDfsBucketTuning() const {
     return master_service_.GetDfsBucketTuning();
 }
 
-tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
 WrappedMasterService::SetDfsBucketTuning(
     const MasterService::DfsBucketTuning& update) {
     return master_service_.SetDfsBucketTuning(update);

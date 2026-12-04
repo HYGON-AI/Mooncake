@@ -279,8 +279,8 @@ class WrappedMasterService {
     uint8_t GetDfsFilterMode() const;
     tl::expected<MasterService::DfsBucketTuning, ErrorCode>
     GetDfsBucketTuning() const;
-    tl::expected<MasterService::DfsBucketTuning, ErrorCode> SetDfsBucketTuning(
-        const MasterService::DfsBucketTuning& update);
+    tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
+    SetDfsBucketTuning(const MasterService::DfsBucketTuning& update);
     bool UsesDfsBucketCreateWorkers() const;
 
     tl::expected<std::vector<std::string>, ErrorCode> GetAllKeysForAdmin();

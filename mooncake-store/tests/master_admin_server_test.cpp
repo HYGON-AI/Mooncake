@@ -2090,6 +2090,8 @@ class DfsBucketTuningAdminTest : public MasterAdminServerTest {
             std::make_unique<ScopedEnvVar>("MOONCAKE_DFS_ROOT_DIR", root_);
         bucket_capacity_ = std::make_unique<ScopedEnvVar>(
             "MOONCAKE_DFS_BUCKET_CAPACITY", "16777216");
+        allocation_timeout_ = std::make_unique<ScopedEnvVar>(
+            "MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS", "25000");
         max_bucket_count_ = std::make_unique<ScopedEnvVar>(
             "MOONCAKE_DFS_MAX_BUCKET_COUNT", "8");
         ready_bucket_count_ = std::make_unique<ScopedEnvVar>(
@@ -2121,6 +2123,7 @@ class DfsBucketTuningAdminTest : public MasterAdminServerTest {
         ready_bucket_count_.reset();
         max_bucket_count_.reset();
         bucket_capacity_.reset();
+        allocation_timeout_.reset();
         root_dir_.reset();
         fs_adapter_.reset();
         allocator_type_.reset();
@@ -2135,6 +2138,7 @@ class DfsBucketTuningAdminTest : public MasterAdminServerTest {
     std::unique_ptr<ScopedEnvVar> fs_adapter_;
     std::unique_ptr<ScopedEnvVar> root_dir_;
     std::unique_ptr<ScopedEnvVar> bucket_capacity_;
+    std::unique_ptr<ScopedEnvVar> allocation_timeout_;
     std::unique_ptr<ScopedEnvVar> max_bucket_count_;
     std::unique_ptr<ScopedEnvVar> ready_bucket_count_;
     std::unique_ptr<ScopedEnvVar> alignment_;
@@ -2236,7 +2240,9 @@ TEST_F(DfsBucketTuningAdminTest, PutRejectsInvalidBodies) {
          {R"({})", R"({"unknown_field":1})",
           R"({"bucket_allocation_timeout_ms":0})",
           R"({"bucket_allocation_timeout_ms":-5})",
+          R"({"bucket_allocation_timeout_ms":600001})",
           R"({"eviction_check_interval_seconds":0})",
+          R"({"eviction_check_interval_seconds":3601})",
           R"({"eviction_high_watermark":1.5})",
           R"({"eviction_low_watermark":-0.1})",
           R"({"ready_bucket_count":-1})",
@@ -2279,12 +2285,11 @@ TEST_F(DfsBucketTuningAdminTest, PutRejectsEnablingReadyPoolWithoutWorkers) {
                                 R"({"ready_bucket_count":4})");
     EXPECT_EQ(response.http_status, 409);
 
-    // Keeping it at zero stays valid, so a full tuning document can be resent
-    // idempotently.
+    // Zero is a startup-only setting and is not accepted by the runtime API.
     response =
         HttpPutJson(port, "/api/v1/dfs/bucket_tuning",
                     R"({"ready_bucket_count":0})");
-    EXPECT_EQ(response.http_status, 200);
+    EXPECT_EQ(response.http_status, 400);
 
     admin.Stop();
 }

@@ -571,7 +571,87 @@ curl -X PUT http://localhost:9003/api/v1/dfs/shard_count \
 
 **Success Response** (HTTP 200): the resulting shard count in `shard_count`.
 
-### Drain Job Endpoints
+### `GET /api/v1/dfs/bucket_tuning`
+
+Query the current runtime tuning values of the DFS bucket allocator. This
+endpoint is available only when the Master is serving a BUCKET allocator.
+
+**Example**:
+
+```bash
+curl http://localhost:9003/api/v1/dfs/bucket_tuning
+```
+
+**Response** (HTTP 200):
+
+```json
+{
+  "success": true,
+  "ready_bucket_count": 4,
+  "bucket_allocation_timeout_ms": 25000,
+  "eviction_high_watermark": 0.9,
+  "eviction_low_watermark": 0.7,
+  "eviction_check_interval_seconds": 5,
+  "ready_bucket_count_dynamic_mutable": true
+}
+```
+
+`ready_bucket_count_dynamic_mutable` is false when the allocator did not start
+background bucket creation workers. In that state, a positive ready target
+cannot be enabled without restarting the process.
+
+### `PUT /api/v1/dfs/bucket_tuning`
+
+Apply a partial runtime update. Omitted fields are not modified. The request
+must contain at least one known field; an empty object or an unknown-only object
+returns HTTP 400.
+
+| Field | Unit | Runtime range | Default |
+|---|---|---:|---:|
+| `ready_bucket_count` | buckets | `1..max_bucket_count` | `4` |
+| `bucket_allocation_timeout_ms` | ms | `1..600000` | `25000` |
+| `eviction_high_watermark` | ratio | `[0,1]` | `0.9` |
+| `eviction_low_watermark` | ratio | `[0,1]`, strictly below high | `0.7` |
+| `eviction_check_interval_seconds` | seconds | `1..3600` (1 hour) | `5` |
+
+The merged watermark values must satisfy `0 <= low < high <= 1`. A rejected
+request is applied atomically: no field is changed.
+
+`ready_bucket_count` cannot be changed to zero through this endpoint. Zero is
+a startup-only mode that uses synchronous bucket creation. A positive target can
+be reduced at runtime when workers are available; existing ready buckets are
+kept and consumed normally. In-flight preallocation still follows the existing
+publish/discard logic if the target changes while creation is in progress. No
+ready bucket files are proactively deleted by this endpoint. Existing
+allocations are not forcibly evicted.
+
+The allocation timeout is a wait budget for ready-pool allocation and bucket
+creation. Synchronous creation in zero-target startup mode is not interruptible.
+The eviction interval controls the DFS maintenance tick, including eviction,
+failed-delete retry, and deferred metadata flush. A changed interval wakes the
+maintenance thread and is used for the next maintenance deadline.
+
+Runtime values are in-memory only. They are not persisted across process
+restart or Master failover. During DFS root allocator reconstruction in the
+same process, the most recently applied values are reapplied to the replacement
+allocator.
+
+**Example**:
+
+```bash
+curl -X PUT http://localhost:9003/api/v1/dfs/bucket_tuning \
+  -H "Content-Type: application/json" \
+  -d '{"bucket_allocation_timeout_ms":300000,
+       "eviction_high_watermark":0.85,
+       "eviction_low_watermark":0.6}'
+```
+
+**Success response** (HTTP 200): `old_value` and `new_value` contain the full
+before/after snapshots. HTTP 400 indicates malformed or invalid parameters;
+HTTP 409 indicates the current allocator state cannot apply the request (for
+example, enabling a ready pool without creation workers); HTTP 503 indicates
+that the Master service plane is not active.
+
 
 Drain jobs migrate all objects away from one or more segments so they can be
 unmounted safely. Job states follow `CREATED -> PLANNING -> RUNNING ->

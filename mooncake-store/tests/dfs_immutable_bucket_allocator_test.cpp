@@ -3691,7 +3691,8 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningAppliesOnlySuppliedFields) {
     ASSERT_TRUE(previous.has_value()) << toString(previous.error());
 
     // Only the supplied field moved.
-    EXPECT_EQ(previous->bucket_allocation_timeout_ms.value_or(0), 25000);
+    EXPECT_EQ(previous->previous.bucket_allocation_timeout_ms.value_or(0),
+              25000);
     const auto tuning = alloc.GetRuntimeTuning();
     EXPECT_EQ(tuning.bucket_allocation_timeout_ms.value_or(0), 60000);
     EXPECT_EQ(tuning.eviction_check_interval_seconds.value_or(0), 5);
@@ -3734,10 +3735,20 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsOutOfRangeValues) {
     };
 
     expect_invalid([](auto* u) { u->ready_bucket_target = -1; });
+    expect_invalid([](auto* u) { u->ready_bucket_target = 9; });
     expect_invalid([](auto* u) { u->bucket_allocation_timeout_ms = 0; });
     expect_invalid([](auto* u) { u->bucket_allocation_timeout_ms = -5; });
+    expect_invalid([](auto* u) { u->bucket_allocation_timeout_ms = 600001; });
+    expect_invalid([](auto* u) {
+        u->bucket_allocation_timeout_ms = std::numeric_limits<int64_t>::max();
+    });
     expect_invalid([](auto* u) { u->eviction_check_interval_seconds = 0; });
     expect_invalid([](auto* u) { u->eviction_check_interval_seconds = -1; });
+    expect_invalid([](auto* u) { u->eviction_check_interval_seconds = 3601; });
+    expect_invalid([](auto* u) {
+        u->eviction_check_interval_seconds =
+            std::numeric_limits<int64_t>::max();
+    });
     expect_invalid([](auto* u) { u->eviction_high_watermark = 1.5; });
     expect_invalid([](auto* u) { u->eviction_high_watermark = -0.1; });
     expect_invalid([](auto* u) { u->eviction_low_watermark = 1.5; });
@@ -3798,19 +3809,35 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsEnablingReadyPool) {
     EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target.value_or(-1), 0);
 
-    // Keeping it at zero is a no-op that must still be accepted, so a caller
-    // can resend the full tuning document idempotently.
+    // Keeping it at zero is no longer a supported runtime update: zero is a
+    // startup-only setting that selects synchronous bucket creation.
     ImmutableBucketAllocator::RuntimeTuning keep_zero;
     keep_zero.ready_bucket_target = 0;
-    EXPECT_TRUE(alloc.ApplyRuntimeTuning(keep_zero).has_value());
+    auto keep_zero_result = alloc.ApplyRuntimeTuning(keep_zero);
+    ASSERT_FALSE(keep_zero_result.has_value());
+    EXPECT_EQ(keep_zero_result.error(), ErrorCode::INVALID_PARAMS);
 }
 
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsWhenAllocatorRetired) {
+    TempDir tmp("bucket_tuning_retired");
+    ImmutableBucketAllocator alloc;
+    ASSERT_TRUE(alloc.Init(MakeBucketConfig(tmp.path(), kBucketCapacity, 8)));
+    auto replacement = alloc.RetireAndCreateReplacementAllocator();
+    ASSERT_NE(replacement, nullptr);
+
+    ImmutableBucketAllocator::RuntimeTuning update;
+    update.bucket_allocation_timeout_ms = 1000;
+    auto result = alloc.ApplyRuntimeTuning(update);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
 TEST(ImmutableBucketAllocatorTest, RuntimeTuningShrinksReadyPool) {
     TempDir tmp("bucket_tuning_ready_shrink");
     ImmutableBucketAllocator alloc;
     auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
     // A non-zero startup target starts the creation workers and preallocates
-    // ready buckets, which a later shrink must be able to reclaim.
+    // ready buckets. Shrinking the target keeps existing ready buckets and
+    // only stops future refill once the target is satisfied.
     config.ready_bucket_target = 2;
     config.bucket_create_concurrency = 1;
     ASSERT_TRUE(alloc.Init(config));
@@ -3818,11 +3845,13 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningShrinksReadyPool) {
     EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target.value_or(-1), 2);
 
     ImmutableBucketAllocator::RuntimeTuning shrink;
-    shrink.ready_bucket_target = 0;
+    shrink.ready_bucket_target = 1;
     auto previous = alloc.ApplyRuntimeTuning(shrink);
     ASSERT_TRUE(previous.has_value()) << toString(previous.error());
-    EXPECT_EQ(previous->ready_bucket_target.value_or(-1), 2);
-    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target.value_or(-1), 0);
+    EXPECT_EQ(previous->previous.ready_bucket_target.value_or(-1), 2);
+    EXPECT_EQ(previous->current.ready_bucket_target.value_or(-1), 1);
+    EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target.value_or(-1), 1);
+    EXPECT_GE(alloc.GetBucketCount(), 2u);
 }
 
 }  // namespace mooncake::test
