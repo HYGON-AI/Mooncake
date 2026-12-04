@@ -52,6 +52,14 @@ class PosixFsAdapter : public FileSystemAdapter {
                                             int iovcnt,
                                             int64_t offset) override;
 
+    tl::expected<int, ErrorCode> OpenFileDirectReadWrite(
+        const std::string& path) override;
+    tl::expected<int, ErrorCode> OpenFileDirectReadWriteExisting(
+        const std::string& path) override;
+    tl::expected<size_t, ErrorCode> DirectWriteAt(int fd, const iovec* iov,
+                                                  int iovcnt,
+                                                  int64_t offset) override;
+
     tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int iovcnt,
                                            int64_t offset) override;
 

@@ -271,6 +271,8 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         config.batch_read_merge_enabled);
     config.direct_read_enabled = Environ::ReadOr(
         Variables::MOONCAKE_DFS_DIRECT_READ_ENABLED, config.direct_read_enabled);
+    config.direct_write_enabled = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_DIRECT_WRITE_ENABLED, config.direct_write_enabled);
     config.batch_get_timeout_ms = Environ::ReadOr(
         Variables::MOONCAKE_DFS_BATCH_GET_TIMEOUT_MS, config.batch_get_timeout_ms);
     config.batch_timeout_fixed_ms = Environ::ReadOr(
@@ -315,6 +317,7 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", batch_read_threads=" << batch_read_threads
         << ", batch_read_merge_enabled=" << batch_read_merge_enabled
         << ", direct_read_enabled=" << direct_read_enabled
+        << ", direct_write_enabled=" << direct_write_enabled
         << ", batch_get_timeout_ms=" << batch_get_timeout_ms
         << ", batch_timeout_fixed_ms=" << batch_timeout_fixed_ms
         << ", batch_get_max_inflight_batches=" << batch_get_max_inflight_batches

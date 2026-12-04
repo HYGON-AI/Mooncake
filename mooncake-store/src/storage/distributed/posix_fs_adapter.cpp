@@ -26,9 +26,9 @@ namespace mooncake {
 namespace {
 
 // O_DIRECT alignment assumed for direct reads: offset, buffer address and
-// length must all be multiples of the filesystem block size. 4096 covers the
-// common 512-byte and 4K-block cases.
-constexpr uint64_t kDirectIoAlignment = 4096;
+// length must all be multiples of the filesystem block size. The shared DFS
+// adapter contract uses the common 4 KiB alignment.
+constexpr uint64_t kDirectIoAlignment = kDfsDirectIoAlignment;
 
 // Single pread chunk cap so a large window never overflows ssize_t.
 constexpr uint64_t kDirectIoMaxChunk = 1ULL << 30;
@@ -306,6 +306,91 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::WriteAt(int fd,
     } while (ret < 0 && errno == EINTR);
     if (ret < 0) {
         scope.MarkSuccess(false);
+        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    }
+    scope.MarkSuccess(true);
+    return static_cast<size_t>(ret);
+}
+
+tl::expected<int, ErrorCode>
+PosixFsAdapter::OpenFileDirectReadWrite(const std::string& path) {
+#ifdef O_DIRECT
+    int fd;
+    do {
+        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_DIRECT |
+                                      O_CLOEXEC,
+                    0644);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) return fd;
+    if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    return tl::make_unexpected(ReadOpenError());
+#else
+    (void)path;
+    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+#endif
+}
+
+tl::expected<int, ErrorCode>
+PosixFsAdapter::OpenFileDirectReadWriteExisting(const std::string& path) {
+#ifdef O_DIRECT
+    int fd;
+    do {
+        fd = ::open(path.c_str(), O_RDWR | O_DIRECT | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) return fd;
+    if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    return tl::make_unexpected(ReadOpenError());
+#else
+    (void)path;
+    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+#endif
+}
+
+tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectWriteAt(
+    int fd, const iovec* iov, int iovcnt, int64_t offset) {
+    if (fd < 0 || offset < 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto valid = ValidateIov(iov, iovcnt);
+    if (!valid) return tl::make_unexpected(valid.error());
+    if (iovcnt == 0) return size_t{0};
+
+    uint64_t total_length = 0;
+    // The backend only routes 4 KiB-aligned bucket entries here. An unaligned
+    // offset/iov is a caller bug (not a filesystem capability limit), so it
+    // fails loudly instead of masquerading as an unsupported adapter.
+    if (static_cast<uint64_t>(offset) % kDirectIoAlignment != 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len > std::numeric_limits<uint64_t>::max() - total_length) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        total_length += iov[i].iov_len;
+        if (iov[i].iov_len == 0) continue;
+        if (reinterpret_cast<uintptr_t>(iov[i].iov_base) % kDirectIoAlignment != 0 ||
+            iov[i].iov_len % kDirectIoAlignment != 0) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
+    if (total_length == 0) return size_t{0};
+
+    IoScope scope(this, /*write=*/true, FsIoPath::kDirect, total_length);
+    ssize_t ret;
+    do {
+        ret = ::pwritev(fd, iov, iovcnt, static_cast<off_t>(offset));
+    } while (ret < 0 && errno == EINTR);
+    if (ret < 0) {
+        const int saved_errno = errno;
+        scope.MarkSuccess(false);
+        if (saved_errno == EINVAL || saved_errno == EOPNOTSUPP ||
+            saved_errno == ENOTSUP) {
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        }
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
     scope.MarkSuccess(true);

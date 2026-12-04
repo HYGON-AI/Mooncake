@@ -309,6 +309,9 @@ class DfsImmutableBucketClientTest : public ::testing::Test {
         distributed_config.alignment = 4096;
         distributed_config.bucket_capacity = 4096;
         distributed_config.max_bucket_count = MaxBucketCount();
+        // FailingBucketPosixAdapter injects failures through WriteAt; keep this
+        // suite on the buffered path so the injected failures are exercised.
+        distributed_config.direct_write_enabled = false;
         auto adapter = std::make_unique<FailingBucketPosixAdapter>();
         adapter_ = adapter.get();
         backend_ = std::make_shared<DistributedStorageBackend>(
@@ -626,6 +629,9 @@ class DfsBucketClientTest : public ::testing::Test {
         distributed_config_.shard_count = 1;
         distributed_config_.shard_capacity = 1024 * 1024;
         distributed_config_.batch_timeout_fixed_ms = 0;
+        // These fixtures inject failures through WriteAt/OpenFileReadWriteExisting;
+        // keep the legacy failure-path tests on the buffered write path.
+        distributed_config_.direct_write_enabled = false;
 
         auto adapter = std::make_unique<FailingBucketFsAdapter>();
         adapter_ = adapter.get();

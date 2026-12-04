@@ -64,6 +64,11 @@ std::string CanonicalizePath(const std::string& path) {
 
 constexpr char kDfsHealthProbePayload[] = "mooncake-dfs-health-v1\n";
 
+// Direct bucket writes require the entry offset, aligned_size and payload
+// address to share an alignment that is also at least the filesystem block
+// size O_DIRECT expects on POSIX.
+constexpr uint64_t kDfsDirectWriteMinAlignment = kDfsDirectIoAlignment;
+
 // The private data-plane extension owns the read merge algorithm. This helper
 // only decides whether the current configuration may use it: the provider
 // issues raw positional I/O, so it is valid only for the POSIX adapter.
@@ -195,6 +200,16 @@ void LogDfeBaselineFallback(const char* direction, size_t count) {
     }
 }
 
+void LogDirectWriteUnsupported(const std::string& detail) {
+    static DfsLogLimiter limiter;
+    if (auto suppressed = limiter.ShouldLog()) {
+        LOG(ERROR) << "DFS direct write unsupported: " << detail
+                   << "; disable MOONCAKE_DFS_DIRECT_WRITE_ENABLED and restart "
+                      "the client, suppressed="
+                   << *suppressed;
+    }
+}
+
 }  // namespace
 
 using l4::kBucketFilePrefix;
@@ -302,6 +317,7 @@ void DistributedStorageBackend::ResetFailedInitializationLocked() {
         std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
         bucket_id_cache_.clear();
         bucket_id_direct_cache_.clear();
+        bucket_id_direct_write_cache_.clear();
         bucket_id_read_cache_.clear();
         bucket_write_context_capability_.reset();
         bucket_write_context_unavailable_ = false;
@@ -389,22 +405,63 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ProbeWrite() {
     const std::string new_probe_path =
         health_probe_path_prefix_ + "_" +
         std::to_string(++health_probe_generation_);
-    auto write_result = fs_adapter_->WriteFile(
-        new_probe_path,
-        std::span<const char>(kDfsHealthProbePayload,
-                              sizeof(kDfsHealthProbePayload) - 1));
-    if (!write_result) {
-        (void)fs_adapter_->DeleteFile(new_probe_path);
-        return tl::make_unexpected(write_result.error());
-    }
-    if (*write_result != sizeof(kDfsHealthProbePayload) - 1) {
-        (void)fs_adapter_->DeleteFile(new_probe_path);
-        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
-    }
-    auto sync_result = fs_adapter_->SyncFile(new_probe_path);
-    if (!sync_result) {
-        (void)fs_adapter_->DeleteFile(new_probe_path);
-        return sync_result;
+    const bool direct_probe = IsBucketMode() &&
+                              distributed_config_.direct_write_enabled &&
+                              distributed_config_.fs_adapter_type == "posix";
+    if (direct_probe) {
+        void* raw = nullptr;
+        if (::posix_memalign(&raw, kDfsDirectWriteMinAlignment,
+                             kDfsDirectWriteMinAlignment) != 0) {
+            (void)fs_adapter_->DeleteFile(new_probe_path);
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+        std::unique_ptr<char, decltype(&std::free)> direct_buffer(
+            static_cast<char*>(raw), &std::free);
+        std::memset(direct_buffer.get(), 0, kDfsDirectWriteMinAlignment);
+        std::memcpy(direct_buffer.get(), kDfsHealthProbePayload,
+                    sizeof(kDfsHealthProbePayload) - 1);
+
+        auto direct_fd = fs_adapter_->OpenFileDirectReadWrite(new_probe_path);
+        if (!direct_fd) {
+            if (direct_fd.error() == ErrorCode::NOT_SUPPORTED) {
+                LogDirectWriteUnsupported("write health probe");
+            }
+            (void)fs_adapter_->DeleteFile(new_probe_path);
+            return tl::make_unexpected(direct_fd.error());
+        }
+        FdGuard direct_guard{fs_adapter_.get(), *direct_fd};
+        iovec direct_iov{direct_buffer.get(), kDfsDirectWriteMinAlignment};
+        auto direct_write = fs_adapter_->DirectWriteAt(
+            direct_guard.fd, &direct_iov, 1, 0);
+        if (!direct_write) {
+            if (direct_write.error() == ErrorCode::NOT_SUPPORTED) {
+                LogDirectWriteUnsupported("write health probe");
+            }
+            (void)fs_adapter_->DeleteFile(new_probe_path);
+            return tl::make_unexpected(direct_write.error());
+        }
+        if (*direct_write != kDfsDirectWriteMinAlignment) {
+            (void)fs_adapter_->DeleteFile(new_probe_path);
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+    } else {
+        auto write_result = fs_adapter_->WriteFile(
+            new_probe_path,
+            std::span<const char>(kDfsHealthProbePayload,
+                                  sizeof(kDfsHealthProbePayload) - 1));
+        if (!write_result) {
+            (void)fs_adapter_->DeleteFile(new_probe_path);
+            return tl::make_unexpected(write_result.error());
+        }
+        if (*write_result != sizeof(kDfsHealthProbePayload) - 1) {
+            (void)fs_adapter_->DeleteFile(new_probe_path);
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        auto sync_result = fs_adapter_->SyncFile(new_probe_path);
+        if (!sync_result) {
+            (void)fs_adapter_->DeleteFile(new_probe_path);
+            return sync_result;
+        }
     }
 
     if (!active_health_probe_path_.empty()) {
@@ -450,10 +507,53 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ProbeWrite() {
     return {};
 }
 
+int DistributedStorageBackend::ApplyBucketWriteContext(int fd) {
+    if (distributed_config_.fs_adapter_type != "posix") {
+        return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+    }
+    bool master_refreshes_mtime = false;
+    {
+        std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
+        if (bucket_write_context_unavailable_) {
+            return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+        }
+        if (bucket_write_context_capability_.has_value()) {
+            master_refreshes_mtime = *bucket_write_context_capability_;
+        } else {
+            std::array<char, kMaxDfsWriteContextCapabilitySize> payload{};
+            auto read = fs_adapter_->ReadFile(
+                root_dir_ + "/" + kDfsWriteContextCapabilityFileName,
+                payload.data(), payload.size());
+            if (read) {
+                master_refreshes_mtime = ParseDfsWriteContextCapability(
+                    std::string_view(payload.data(), *read),
+                    &master_refreshes_mtime);
+            }
+            bucket_write_context_capability_ = master_refreshes_mtime;
+        }
+    }
+    if (!master_refreshes_mtime) return MOONCAKE_EXT_STATUS_DISABLED;
+
+    const int status = mooncake::ext::DfeProvider::Instance().PrepareBucketWrite(
+        fd, distributed_config_.bucket_capacity, root_dir_);
+    if (status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED ||
+        status == MOONCAKE_EXT_STATUS_UNAVAILABLE) {
+        std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
+        bucket_write_context_unavailable_ = true;
+        static DfsLogLimiter unavailable_log_limiter;
+        if (auto suppressed = unavailable_log_limiter.ShouldLog()) {
+            LOG(INFO) << "DFS write-context optimization unavailable; "
+                         "using baseline bucket writes, suppressed="
+                      << *suppressed;
+        }
+    }
+    return status;
+}
+
 tl::expected<std::shared_ptr<DistributedStorageBackend::OpenFileHandle>,
              ErrorCode>
-DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
-                                           const UUID& epoch) {
+DistributedStorageBackend::GetOrOpenBucketBuffered(int64_t bucket_id,
+                                                   const UUID& epoch) {
     {
         std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
         auto it = bucket_id_cache_.find(bucket_id);
@@ -478,62 +578,17 @@ DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
     // below can throw (e.g. bad_alloc) and used to leak it.
     FdGuard fd_guard{fs_adapter_.get(), fd};
 
-    if (distributed_config_.fs_adapter_type == "posix") {
-        int prepare_status = MOONCAKE_EXT_STATUS_UNAVAILABLE;
-        bool master_refreshes_mtime = false;
-        {
-            std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
-            if (bucket_write_context_unavailable_) {
-                prepare_status = MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
-            } else if (bucket_write_context_capability_.has_value()) {
-                master_refreshes_mtime = *bucket_write_context_capability_;
-                prepare_status = master_refreshes_mtime
-                                     ? MOONCAKE_EXT_STATUS_OK
-                                     : MOONCAKE_EXT_STATUS_DISABLED;
-            } else {
-                std::array<char, kMaxDfsWriteContextCapabilitySize> payload{};
-                auto read = fs_adapter_->ReadFile(
-                    root_dir_ + "/" + kDfsWriteContextCapabilityFileName,
-                    payload.data(), payload.size());
-                if (read) {
-                    master_refreshes_mtime = ParseDfsWriteContextCapability(
-                        std::string_view(payload.data(), *read),
-                        &master_refreshes_mtime);
-                }
-                bucket_write_context_capability_ = master_refreshes_mtime;
-                prepare_status = master_refreshes_mtime
-                                     ? MOONCAKE_EXT_STATUS_OK
-                                     : MOONCAKE_EXT_STATUS_DISABLED;
-            }
+    if (ApplyBucketWriteContext(fd_guard.fd) == MOONCAKE_EXT_STATUS_IO_ERROR) {
+        static DfsLogLimiter prepare_log_limiter;
+        if (auto suppressed = prepare_log_limiter.ShouldLog()) {
+            LOG(WARNING) << "DFS write-context preparation failed; reopening "
+                            "bucket fd, suppressed="
+                         << *suppressed;
         }
-        if (prepare_status == MOONCAKE_EXT_STATUS_OK) {
-            prepare_status =
-                mooncake::ext::DfeProvider::Instance().PrepareBucketWrite(
-                    fd_guard.fd, distributed_config_.bucket_capacity,
-                    root_dir_);
-        }
-        if (prepare_status == MOONCAKE_EXT_STATUS_IO_ERROR) {
-            static DfsLogLimiter prepare_log_limiter;
-            if (auto suppressed = prepare_log_limiter.ShouldLog()) {
-                LOG(WARNING) << "DFS write-context preparation failed; "
-                                "reopening bucket fd, suppressed="
-                             << *suppressed;
-            }
-            (void)fs_adapter_->CloseFile(fd_guard.release());
-            auto reopened = fs_adapter_->OpenFileReadWriteExisting(path);
-            if (!reopened) return tl::make_unexpected(reopened.error());
-            fd_guard.fd = *reopened;
-        } else if (prepare_status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED ||
-                   prepare_status == MOONCAKE_EXT_STATUS_UNAVAILABLE) {
-            std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
-            bucket_write_context_unavailable_ = true;
-            static DfsLogLimiter unavailable_log_limiter;
-            if (auto suppressed = unavailable_log_limiter.ShouldLog()) {
-                LOG(INFO) << "DFS write-context optimization unavailable; "
-                             "using baseline bucket writes, suppressed="
-                          << *suppressed;
-            }
-        }
+        (void)fs_adapter_->CloseFile(fd_guard.release());
+        auto reopened = fs_adapter_->OpenFileReadWriteExisting(path);
+        if (!reopened) return tl::make_unexpected(reopened.error());
+        fd_guard.fd = *reopened;
     }
 
     auto handle = std::make_shared<OpenFileHandle>();
@@ -556,6 +611,82 @@ DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
     // Another thread may have populated the cache while we were opening; keep
     // the winner and let our handle close its own fd on destruction.
     auto [it, inserted] = bucket_id_cache_.emplace(bucket_id, handle);
+    (void)inserted;
+    return it->second;
+}
+
+tl::expected<std::shared_ptr<DistributedStorageBackend::OpenFileHandle>,
+             ErrorCode>
+DistributedStorageBackend::GetOrOpenBucket(int64_t bucket_id,
+                                           const UUID& epoch) {
+    // Direct bucket writes are a POSIX-only feature: the O_DIRECT constraints
+    // are adapter specific, and an adapter without them (e.g. hf3fs USRBIO,
+    // which already bypasses the page cache) keeps its buffered path.
+    if (!distributed_config_.direct_write_enabled ||
+        distributed_config_.fs_adapter_type != "posix") {
+        return GetOrOpenBucketBuffered(bucket_id, epoch);
+    }
+    // Direct I/O needs the entry offset, aligned_size and payload buffer to
+    // share an alignment that is at least the filesystem block size.
+    if (distributed_config_.alignment < kDfsDirectWriteMinAlignment) {
+        LOG(ERROR) << "DFS direct write requires MOONCAKE_DFS_ALIGNMENT >= "
+                      << kDfsDirectWriteMinAlignment
+                   << "; disable MOONCAKE_DFS_DIRECT_WRITE_ENABLED and "
+                      "restart the client";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    {
+        std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
+        auto it = bucket_id_direct_write_cache_.find(bucket_id);
+        if (it != bucket_id_direct_write_cache_.end()) return it->second;
+    }
+
+    const std::string path = canonical_root_dir_ + "/" + kBucketFilePrefix +
+                             ImmutableBucketAllocator::FormatBucketId(bucket_id) +
+                             kBucketDataSuffix;
+    // Apply the same write-context ioctl the buffered handle gets. It skips
+    // per-write mtime updates and is orthogonal to O_DIRECT; dropping it here
+    // would silently disable the concurrent-write optimization whenever direct
+    // writes are on.
+    auto fd_result = fs_adapter_->OpenFileDirectReadWriteExisting(path);
+    if (!fd_result) {
+        if (fd_result.error() == ErrorCode::NOT_SUPPORTED) {
+            LogDirectWriteUnsupported("opening bucket " + path);
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        }
+        return tl::make_unexpected(fd_result.error());
+    }
+
+    FdGuard fd_guard{fs_adapter_.get(), *fd_result};
+    if (ApplyBucketWriteContext(fd_guard.fd) == MOONCAKE_EXT_STATUS_IO_ERROR) {
+        static DfsLogLimiter prepare_log_limiter;
+        if (auto suppressed = prepare_log_limiter.ShouldLog()) {
+            LOG(WARNING) << "DFS direct write-context preparation failed; "
+                            "reopening direct bucket fd, suppressed="
+                         << *suppressed;
+        }
+        (void)fs_adapter_->CloseFile(fd_guard.release());
+        auto reopened = fs_adapter_->OpenFileDirectReadWriteExisting(path);
+        if (!reopened) return tl::make_unexpected(reopened.error());
+        fd_guard.fd = *reopened;
+    }
+
+    auto handle = std::make_shared<OpenFileHandle>();
+    handle->adapter = fs_adapter_.get();
+    handle->path = path;
+    handle->direct_write = true;
+    if (master_epoch_provider_) {
+        auto current_epoch = master_epoch_provider_();
+        if (!current_epoch) return tl::make_unexpected(current_epoch.error());
+        if (*current_epoch != epoch) {
+            return tl::make_unexpected(ErrorCode::DFS_STALE_HANDLE);
+        }
+    }
+    // Transfer ownership only after every early return above, so a stale epoch
+    // cannot leave both the guard and the handle owning the same fd.
+    handle->fd = fd_guard.release();
+    std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
+    auto [it, inserted] = bucket_id_direct_write_cache_.emplace(bucket_id, handle);
     (void)inserted;
     return it->second;
 }
@@ -619,6 +750,7 @@ DistributedStorageBackend::CleanupBucketFd(int64_t bucket_id) {
 
     std::shared_ptr<OpenFileHandle> regular_handle;
     std::shared_ptr<OpenFileHandle> direct_handle;
+    std::shared_ptr<OpenFileHandle> direct_write_handle;
     std::shared_ptr<OpenFileHandle> read_handle;
     {
         std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
@@ -626,14 +758,20 @@ DistributedStorageBackend::CleanupBucketFd(int64_t bucket_id) {
         if (regular_it != bucket_id_cache_.end()) regular_handle = regular_it->second;
         auto direct_it = bucket_id_direct_cache_.find(bucket_id);
         if (direct_it != bucket_id_direct_cache_.end()) direct_handle = direct_it->second;
+        auto direct_write_it = bucket_id_direct_write_cache_.find(bucket_id);
+        if (direct_write_it != bucket_id_direct_write_cache_.end()) {
+            direct_write_handle = direct_write_it->second;
+        }
         auto read_it = bucket_id_read_cache_.find(bucket_id);
         if (read_it != bucket_id_read_cache_.end()) read_handle = read_it->second;
     }
-    if (!regular_handle && !direct_handle && !read_handle) return false;
+    if (!regular_handle && !direct_handle && !direct_write_handle &&
+        !read_handle) return false;
 
     const auto& handle = regular_handle ? regular_handle
                           : direct_handle ? direct_handle
-                                          : read_handle;
+                          : direct_write_handle ? direct_write_handle
+                                                 : read_handle;
     struct stat path_stat {};
     if (::stat(handle->path.c_str(), &path_stat) == 0) return false;
     if (errno != ENOENT && errno != ESTALE) {
@@ -652,6 +790,12 @@ DistributedStorageBackend::CleanupBucketFd(int64_t bucket_id) {
     if (direct_it != bucket_id_direct_cache_.end() &&
         direct_it->second == direct_handle) {
         bucket_id_direct_cache_.erase(direct_it);
+        erased = true;
+    }
+    auto direct_write_it = bucket_id_direct_write_cache_.find(bucket_id);
+    if (direct_write_it != bucket_id_direct_write_cache_.end() &&
+        direct_write_it->second == direct_write_handle) {
+        bucket_id_direct_write_cache_.erase(direct_write_it);
         erased = true;
     }
     auto read_it = bucket_id_read_cache_.find(bucket_id);
@@ -760,6 +904,7 @@ DistributedStorageBackend::InvalidateAllBucketFds() {
         std::lock_guard<std::mutex> lock(bucket_cache_mutex_);
         handles.reserve(bucket_id_cache_.size() +
                         bucket_id_direct_cache_.size() +
+                        bucket_id_direct_write_cache_.size() +
                         bucket_id_read_cache_.size());
         for (auto& [bucket_id, handle] : bucket_id_cache_) {
             handles.push_back(std::move(handle));
@@ -767,11 +912,15 @@ DistributedStorageBackend::InvalidateAllBucketFds() {
         for (auto& [bucket_id, handle] : bucket_id_direct_cache_) {
             handles.push_back(std::move(handle));
         }
+        for (auto& [bucket_id, handle] : bucket_id_direct_write_cache_) {
+            handles.push_back(std::move(handle));
+        }
         for (auto& [bucket_id, handle] : bucket_id_read_cache_) {
             handles.push_back(std::move(handle));
         }
         bucket_id_cache_.clear();
         bucket_id_direct_cache_.clear();
+        bucket_id_direct_write_cache_.clear();
         bucket_id_read_cache_.clear();
     }
     return handles.size();
@@ -794,6 +943,9 @@ DistributedStorageBackend::CleanupStaleBucketFds(
             if (!active_ids.contains(bucket_id)) bucket_ids.push_back(bucket_id);
         }
         for (const auto& [bucket_id, handle] : bucket_id_direct_cache_) {
+            if (!active_ids.contains(bucket_id)) bucket_ids.push_back(bucket_id);
+        }
+        for (const auto& [bucket_id, handle] : bucket_id_direct_write_cache_) {
             if (!active_ids.contains(bucket_id)) bucket_ids.push_back(bucket_id);
         }
         for (const auto& [bucket_id, handle] : bucket_id_read_cache_) {
@@ -894,6 +1046,16 @@ DistributedStorageBackend::BatchWriteBucket(
         ResolvedTarget target;
         uint64_t offset;
         std::vector<char> payload;
+        std::unique_ptr<char, decltype(&std::free)> aligned_payload{nullptr,
+                                                                     &std::free};
+        size_t payload_size = 0;
+
+        const char* data() const {
+            return aligned_payload ? aligned_payload.get() : payload.data();
+        }
+        char* mutable_data() {
+            return aligned_payload ? aligned_payload.get() : payload.data();
+        }
     };
     std::vector<Prepared> prepared;
     prepared.reserve(requests.size());
@@ -905,8 +1067,22 @@ DistributedStorageBackend::BatchWriteBucket(
             continue;
         }
         uint64_t value_size = 0;
-        std::vector<char> payload(
-            static_cast<size_t>(request.descriptor.aligned_size), 0);
+        const size_t payload_size =
+            static_cast<size_t>(request.descriptor.aligned_size);
+        Prepared item{i, std::move(*target), request.descriptor.offset};
+        if (item.target.direct_write) {
+            void* raw = nullptr;
+            if (::posix_memalign(&raw, distributed_config_.alignment,
+                                 payload_size) != 0) {
+                results[i] = tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                continue;
+            }
+            item.aligned_payload.reset(static_cast<char*>(raw));
+            std::memset(item.aligned_payload.get(), 0, payload_size);
+        } else {
+            item.payload.assign(payload_size, 0);
+        }
+        item.payload_size = payload_size;
         size_t payload_offset = 0;
         bool invalid = false;
         for (const auto& slice : request.slices) {
@@ -916,7 +1092,8 @@ DistributedStorageBackend::BatchWriteBucket(
                 break;
             }
             if (slice.size) {
-                std::memcpy(payload.data() + payload_offset, slice.ptr, slice.size);
+                std::memcpy(item.mutable_data() + payload_offset, slice.ptr,
+                            slice.size);
                 payload_offset += slice.size;
                 value_size += slice.size;
             }
@@ -925,24 +1102,28 @@ DistributedStorageBackend::BatchWriteBucket(
             results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             continue;
         }
-        prepared.push_back({i, std::move(*target),
-                            request.descriptor.offset,
-                            std::move(payload)});
+        prepared.push_back(std::move(item));
     }
 
     // Baseline write for one prepared object. Shared by the all-baseline path
     // and by the fallback that only redoes objects the provider rejected.
     const auto write_one = [&](size_t prepared_index) {
         const auto& item = prepared[prepared_index];
-        const auto& payload = item.payload;
+        const int fd = item.target.fd;
+        const bool direct_write = item.target.direct_write;
+        const char* payload = item.data();
         uint64_t written = 0;
         ErrorCode error = ErrorCode::OK;
-        while (written < payload.size()) {
-            iovec iov{const_cast<char*>(payload.data()) + written,
-                      static_cast<size_t>(payload.size() - written)};
-            auto result = fs_adapter_->WriteAt(
-                item.target.fd, &iov, 1,
-                static_cast<int64_t>(item.offset + written));
+        while (written < item.payload_size) {
+            iovec iov{const_cast<char*>(payload) + written,
+                      static_cast<size_t>(item.payload_size - written)};
+            auto result = direct_write
+                              ? fs_adapter_->DirectWriteAt(
+                                    fd, &iov, 1,
+                                    static_cast<int64_t>(item.offset + written))
+                              : fs_adapter_->WriteAt(
+                                    fd, &iov, 1,
+                                    static_cast<int64_t>(item.offset + written));
             if (!result) {
                 error = result.error();
                 break;
@@ -956,6 +1137,10 @@ DistributedStorageBackend::BatchWriteBucket(
         if (error == ErrorCode::OK) {
             results[item.index] = {};
         } else {
+            if (direct_write && error == ErrorCode::NOT_SUPPORTED) {
+                LogDirectWriteUnsupported("writing request index " +
+                                          std::to_string(item.index));
+            }
             results[item.index] = tl::make_unexpected(error);
         }
     };
@@ -967,49 +1152,63 @@ DistributedStorageBackend::BatchWriteBucket(
         std::vector<mooncake_ext_iovec> iovecs(prepared.size());
         std::vector<mooncake_ext_io_request> io_requests(prepared.size());
         for (size_t i = 0; i < prepared.size(); ++i) {
-            iovecs[i].base = prepared[i].payload.data();
-            iovecs[i].length = prepared[i].payload.size();
+            iovecs[i].base = const_cast<char*>(prepared[i].data());
+            iovecs[i].length = prepared[i].payload_size;
             auto& request = io_requests[i];
             request.fd = prepared[i].target.fd;
             request.offset = prepared[i].offset;
-            request.total_size = prepared[i].payload.size();
+            request.total_size = prepared[i].payload_size;
             request.op = MOONCAKE_EXT_IO_WRITE;
+            request.direct_io = prepared[i].target.direct_write ? 1u : 0u;
             request.mergeable = 1;
             request.iovecs = &iovecs[i];
             request.iovec_count = 1;
         }
         std::vector<mooncake_ext_io_result> io_results(prepared.size());
-        if (mooncake::ext::DfeProvider::Instance().IoBatch(
+        if (!mooncake::ext::DfeProvider::Instance().IoBatch(
                 io_requests.data(), io_results.data(), io_requests.size())) {
-            std::vector<size_t> fallback;
-            for (size_t i = 0; i < io_results.size(); ++i) {
-                const auto& item = prepared[i];
-                const bool ok =
-                    io_results[i].status == MOONCAKE_EXT_STATUS_OK &&
-                    io_results[i].bytes_done == item.payload.size();
-                if (ok) {
-                    results[item.index] = tl::expected<void, ErrorCode>{};
-                    continue;
-                }
-                if (ExtStatusNeedsBaselineFallback(io_results[i].status)) {
-                    // Shape/availability rejection: redo only this object on
-                    // the baseline path, never the objects already served.
-                    fallback.push_back(i);
-                    continue;
-                }
-                // A real I/O error is final. Retrying it would repeat the
-                // same failing write, so map it through the provider's errno.
-                results[item.index] = tl::make_unexpected(
-                    MapExtWriteFailure(io_results[i].status,
-                                       io_results[i].error_code));
-            }
-            if (!fallback.empty()) {
-                LogDfeBaselineFallback("write", fallback.size());
-                RunParallel(fallback.size(), kFallbackThreads,
-                            [&](size_t k) { write_one(fallback[k]); });
-            }
+            LogDfeBaselineFallback("write", prepared.size());
+            RunParallel(prepared.size(), kFallbackThreads,
+                        [&](size_t k) { write_one(k); });
             return results;
         }
+        std::vector<size_t> fallback;
+        for (size_t i = 0; i < io_results.size(); ++i) {
+            const auto& item = prepared[i];
+            const bool ok =
+                io_results[i].status == MOONCAKE_EXT_STATUS_OK &&
+                io_results[i].bytes_done == item.payload_size;
+            if (ok) {
+                results[item.index] = tl::expected<void, ErrorCode>{};
+                continue;
+            }
+            if (ExtStatusNeedsBaselineFallback(io_results[i].status)) {
+                fallback.push_back(i);
+                continue;
+            }
+            const bool direct_io_unsupported =
+                item.target.direct_write &&
+                io_results[i].status == MOONCAKE_EXT_STATUS_IO_ERROR &&
+                (io_results[i].error_code == EINVAL ||
+                 io_results[i].error_code == EOPNOTSUPP ||
+                 io_results[i].error_code == ENOTSUP);
+            if (direct_io_unsupported) {
+                LogDirectWriteUnsupported(
+                    "DFE write request index " + std::to_string(item.index));
+                results[item.index] =
+                    tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+                continue;
+            }
+            results[item.index] = tl::make_unexpected(
+                MapExtWriteFailure(io_results[i].status,
+                                   io_results[i].error_code));
+        }
+        if (!fallback.empty()) {
+            LogDfeBaselineFallback("write", fallback.size());
+            RunParallel(fallback.size(), kFallbackThreads,
+                        [&](size_t k) { write_one(fallback[k]); });
+        }
+        return results;
     }
 
     // Baseline write path: one positional write per object. Run merging and
@@ -1374,6 +1573,17 @@ DistributedStorageBackend::InitBucketModeLocked() {
     // Bucket data files are created by the master's allocator and opened
     // on demand here, so there is no fixed shard table to preopen.
     if (!distributed_config_.ValidateForBucketAllocator()) {
+        ResetFailedInitializationLocked();
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (distributed_config_.direct_write_enabled &&
+        distributed_config_.fs_adapter_type == "posix" &&
+        distributed_config_.alignment < kDfsDirectWriteMinAlignment) {
+        LOG(ERROR) << "DFS direct write requires MOONCAKE_DFS_ALIGNMENT >= "
+                      << kDfsDirectWriteMinAlignment
+                   << ", alignment=" << distributed_config_.alignment
+                   << "; disable MOONCAKE_DFS_DIRECT_WRITE_ENABLED and "
+                      "restart the client";
         ResetFailedInitializationLocked();
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
