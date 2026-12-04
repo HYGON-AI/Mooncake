@@ -178,6 +178,42 @@ class MasterService {
     }
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
 
+    /**
+     * @brief Runtime-tunable DFS bucket allocator knobs exposed over admin HTTP.
+     *
+     * Every field is optional; an unset field keeps its current value. Fields
+     * are validated together (low < high watermark) before any of them is
+     * applied, so a rejected request leaves the allocator untouched.
+     */
+    struct DfsBucketTuning {
+        std::optional<int64_t> ready_bucket_count;
+        std::optional<int64_t> bucket_allocation_timeout_ms;
+        std::optional<double> eviction_high_watermark;
+        std::optional<double> eviction_low_watermark;
+        std::optional<int64_t> eviction_check_interval_seconds;
+    };
+
+    /** Snapshot of the tunable values, or UNAVAILABLE_IN_CURRENT_MODE. */
+    tl::expected<DfsBucketTuning, ErrorCode> GetDfsBucketTuning() const;
+
+    /**
+     * @brief Apply a partial tuning update to the bucket allocator.
+     *
+     * Only valid in BUCKET mode. Returns the values in effect before the call
+     * on success, and leaves the allocator unchanged on any validation error.
+     */
+    tl::expected<DfsBucketTuning, ErrorCode> SetDfsBucketTuning(
+        const DfsBucketTuning& update);
+
+    /**
+     * @brief Whether runtime ready_bucket_count changes can take effect.
+     *
+     * True only when the bucket allocator started background creation workers.
+     * When false, a positive ready_bucket_count cannot be enabled without a
+     * restart, because nothing would refill the ready pool.
+     */
+    bool UsesDfsBucketCreateWorkers() const;
+
     bool UsesDfsBucketAllocator() const {
         return bucket_allocator_.get() != nullptr;
     }

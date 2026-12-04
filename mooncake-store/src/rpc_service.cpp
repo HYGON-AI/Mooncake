@@ -2162,6 +2162,21 @@ uint8_t WrappedMasterService::GetDfsFilterMode() const {
     return master_service_.GetDfsFilterMode();
 }
 
+tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+WrappedMasterService::GetDfsBucketTuning() const {
+    return master_service_.GetDfsBucketTuning();
+}
+
+tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+WrappedMasterService::SetDfsBucketTuning(
+    const MasterService::DfsBucketTuning& update) {
+    return master_service_.SetDfsBucketTuning(update);
+}
+
+bool WrappedMasterService::UsesDfsBucketCreateWorkers() const {
+    return master_service_.UsesDfsBucketCreateWorkers();
+}
+
 tl::expected<std::vector<std::string>, ErrorCode>
 WrappedMasterService::GetAllKeysForAdmin() {
     // Compatibility endpoint: /get_all_keys historically listed only the

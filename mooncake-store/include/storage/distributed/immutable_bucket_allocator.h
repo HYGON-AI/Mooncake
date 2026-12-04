@@ -190,7 +190,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     bool IsEvictionEnabled() const override { return eviction_enabled_; }
 
     std::chrono::seconds GetEvictionCheckInterval() const override {
-        return eviction_check_interval_;
+        return std::chrono::seconds(
+            eviction_check_interval_seconds_.load(std::memory_order_acquire));
     }
 
     uint64_t GetTotalCapacity() const override;
@@ -212,6 +213,47 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * @return the previous value of max_bucket_count_.
      */
     int64_t SetMaxBucketCount(int64_t new_max_bucket_count);
+
+    /**
+     * @brief Runtime-tunable bucket allocator knobs.
+     *
+     * Every field is applied under mutex_ and only affects work that starts
+     * after the call, so in-flight allocations, evictions and bucket creations
+     * finish under the value they began with.
+     */
+    struct RuntimeTuning {
+        std::optional<int64_t> ready_bucket_target;
+        std::optional<int64_t> bucket_allocation_timeout_ms;
+        std::optional<double> eviction_high_watermark;
+        std::optional<double> eviction_low_watermark;
+        std::optional<int64_t> eviction_check_interval_seconds;
+    };
+
+    /** Current values, read under mutex_. */
+    RuntimeTuning GetRuntimeTuning() const;
+
+    /**
+     * @brief Apply a partial runtime tuning update.
+     *
+     * Unset fields keep their current value; when nothing is validated or
+     * applied the call is a no-op that still returns the previous values.
+     *
+     * Rejected with INVALID_PARAMS when a supplied field is out of range, or
+     * when the merged watermarks do not satisfy 0 <= low < high <= 1 — the
+     * merge is what makes a request touching only one side safe.
+     * Rejected with UNAVAILABLE_IN_CURRENT_MODE when ready_bucket_target would
+     * go from 0 to positive while no creation workers exist: nothing would
+     * refill the ready pool and every allocation would wait out its deadline.
+     *
+     * On any rejection nothing is applied.
+     */
+    tl::expected<RuntimeTuning, ErrorCode> ApplyRuntimeTuning(
+        const RuntimeTuning& update);
+
+    /** True when background bucket creation workers exist. */
+    bool HasBucketCreateWorkers() const {
+        return bucket_create_worker_count_.load(std::memory_order_acquire) > 0;
+    }
 
     /**
      * @brief Mark a reservation as durable so restart recovery may revive it.
@@ -608,13 +650,22 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     size_t ready_bucket_target_ = 4;
     size_t bucket_create_concurrency_ = 2;
     size_t bucket_delete_concurrency_ = 8;
-    std::chrono::milliseconds bucket_allocation_timeout_{25000};
+    // Snapshotted at the start of each BatchAllocate, before mutex_ is taken,
+    // so the wait budget never restarts mid-call and the setter needs no lock.
+    std::atomic<int64_t> bucket_allocation_timeout_ms_{25000};
 
     bool eviction_enabled_ = true;
     double eviction_high_watermark_ = 0.9;
     double eviction_low_watermark_ = 0.7;
     double low_utilization_threshold_ = 0.0;
-    std::chrono::seconds eviction_check_interval_{5};
+    // Read by the master's eviction thread through GetEvictionCheckInterval(),
+    // which is const and lock-free, so the value is stored atomically and the
+    // setter never needs mutex_.
+    std::atomic<int64_t> eviction_check_interval_seconds_{5};
+    // Number of bucket creation workers started at Init(). Zero means the
+    // synchronous creation path is the only one available, so ready_bucket_target
+    // cannot be re-enabled at runtime.
+    std::atomic<size_t> bucket_create_worker_count_{0};
     std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;
     mutable std::mutex mutex_;

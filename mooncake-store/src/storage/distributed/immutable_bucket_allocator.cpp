@@ -256,8 +256,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         static_cast<size_t>(config.bucket_create_concurrency);
     bucket_delete_concurrency_ =
         static_cast<size_t>(config.bucket_delete_concurrency);
-    bucket_allocation_timeout_ =
-        std::chrono::milliseconds(config.bucket_allocation_timeout_ms);
+    bucket_allocation_timeout_ms_.store(config.bucket_allocation_timeout_ms,
+                                       std::memory_order_release);
     eviction_enabled_ = config.eviction_enabled;
     eviction_high_watermark_ = config.eviction_high_watermark;
     eviction_low_watermark_ = config.eviction_low_watermark;
@@ -265,7 +265,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
                                   config.low_utilization_threshold < 1.0)
                                      ? config.low_utilization_threshold
                                      : 0.0;
-    eviction_check_interval_ = config.eviction_check_interval;
+    eviction_check_interval_seconds_.store(
+        config.eviction_check_interval.count(), std::memory_order_release);
     provider_seal_notification_enabled_ =
         config.fs_adapter_type == "posix" &&
         mooncake::ext::DfeProvider::Instance().available() &&
@@ -350,6 +351,11 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
                 bucket_create_workers_.emplace_back(
                     &ImmutableBucketAllocator::BucketCreateWorker, this);
             }
+            // Publish only after every worker started, so a runtime tuning
+            // update can never re-enable the background path on a half-built
+            // pool.
+            bucket_create_worker_count_.store(bucket_create_workers_.size(),
+                                              std::memory_order_release);
         } catch (const std::system_error& e) {
             LOG(ERROR) << "Failed to start DFS bucket creation workers: "
                        << e.what();
@@ -860,6 +866,10 @@ void ImmutableBucketAllocator::StopBucketWorkers() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_bucket_workers_ = true;
+        // Clear the published worker count together with the stop flag so a
+        // concurrent tuning update cannot re-enable the ready pool while the
+        // workers are shutting down.
+        bucket_create_worker_count_.store(0, std::memory_order_release);
         initialization_creations_remaining_ = 0;
         while (!delete_queue_.empty()) {
             auto& pending = delete_queue_.front();
@@ -1221,7 +1231,8 @@ ImmutableBucketAllocator::EnsureActiveBucket(
         static DfsLogLimiter timeout_log_limiter;
         if (auto suppressed = timeout_log_limiter.ShouldLog()) {
             LOG(WARNING) << "DFS bucket allocation wait timed out, timeout_ms="
-                         << bucket_allocation_timeout_.count()
+                         << bucket_allocation_timeout_ms_.load(
+                                std::memory_order_acquire)
                          << ", ready_count=" << ready_bucket_ids_.size()
                          << ", in_flight=" << bucket_creations_in_flight_
                          << ", waiting_allocators=" << waiting_allocators_
@@ -1611,8 +1622,12 @@ ImmutableBucketAllocator::Allocate(const std::string& key, uint64_t size) {
 std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
     const std::vector<BatchAllocateRequest>& requests) {
     // Never restart the wait budget on wakeup, a new key, or bucket rollover.
-    const auto deadline =
-        std::chrono::steady_clock::now() + bucket_allocation_timeout_;
+    // The timeout is snapshotted once, so a concurrent tuning update only
+    // affects the next BatchAllocate call.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(
+                              bucket_allocation_timeout_ms_.load(
+                                  std::memory_order_acquire));
     std::vector<BatchAllocateResult> results;
     results.reserve(requests.size());
     for (const auto& request : requests) {
@@ -2162,6 +2177,155 @@ int64_t ImmutableBucketAllocator::SetMaxBucketCount(int64_t new_max_bucket_count
               << new_max_bucket_count
               << ", removed_ready_buckets=" << removed_ready_buckets.size();
     return old;
+}
+
+ImmutableBucketAllocator::RuntimeTuning
+ImmutableBucketAllocator::GetRuntimeTuning() const {
+    RuntimeTuning tuning;
+    std::lock_guard<std::mutex> lock(mutex_);
+    tuning.ready_bucket_target = static_cast<int64_t>(ready_bucket_target_);
+    tuning.bucket_allocation_timeout_ms =
+        bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
+    tuning.eviction_high_watermark = eviction_high_watermark_;
+    tuning.eviction_low_watermark = eviction_low_watermark_;
+    tuning.eviction_check_interval_seconds =
+        eviction_check_interval_seconds_.load(std::memory_order_acquire);
+    return tuning;
+}
+
+tl::expected<ImmutableBucketAllocator::RuntimeTuning, ErrorCode>
+ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
+    if (update.ready_bucket_target.has_value() &&
+        *update.ready_bucket_target < 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (update.bucket_allocation_timeout_ms.has_value() &&
+        *update.bucket_allocation_timeout_ms <= 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (update.eviction_check_interval_seconds.has_value() &&
+        *update.eviction_check_interval_seconds <= 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto valid_watermark = [](double value) {
+        return value >= 0.0 && value <= 1.0;
+    };
+    if (update.eviction_high_watermark.has_value() &&
+        !valid_watermark(*update.eviction_high_watermark)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (update.eviction_low_watermark.has_value() &&
+        !valid_watermark(*update.eviction_low_watermark)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    std::vector<int64_t> removed_ready_buckets;
+    RuntimeTuning previous;
+    RuntimeTuning applied;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        previous.ready_bucket_target = static_cast<int64_t>(ready_bucket_target_);
+        previous.bucket_allocation_timeout_ms =
+            bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
+        previous.eviction_high_watermark = eviction_high_watermark_;
+        previous.eviction_low_watermark = eviction_low_watermark_;
+        previous.eviction_check_interval_seconds =
+            eviction_check_interval_seconds_.load(std::memory_order_acquire);
+
+        const double next_high = update.eviction_high_watermark.value_or(
+            eviction_high_watermark_);
+        const double next_low =
+            update.eviction_low_watermark.value_or(eviction_low_watermark_);
+        // Cross-field validation uses the merged result, so updating only one
+        // side is checked against the other side's current value.
+        if (!(next_low >= 0.0 && next_low < next_high && next_high <= 1.0)) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+
+        const size_t previous_ready_target = ready_bucket_target_;
+        if (update.ready_bucket_target.has_value() &&
+            *update.ready_bucket_target > 0 &&
+            (bucket_create_worker_count_.load(std::memory_order_acquire) == 0 ||
+             stop_bucket_workers_)) {
+            // Keep the worker-availability check under mutex_: StopBucketWorkers
+            // changes both flags under this lock, so a concurrent update cannot
+            // enable a ready pool after its workers have started shutting down.
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+        }
+        if (update.ready_bucket_target.has_value()) {
+            ready_bucket_target_ =
+                static_cast<size_t>(*update.ready_bucket_target);
+            if (ready_bucket_target_ < previous_ready_target) {
+                // Shrinking leaves surplus ready buckets with no consumer, so
+                // drop them the same way SetMaxBucketCount does.
+                while (ready_bucket_ids_.size() >
+                       EffectiveReadyTargetLocked()) {
+                    const int64_t bucket_id = ready_bucket_ids_.back();
+                    ready_bucket_ids_.pop_back();
+                    auto it = buckets_.find(bucket_id);
+                    if (it == buckets_.end() || !it->second->ready) continue;
+                    total_used_bytes_ -= it->second->append_offset;
+                    buckets_.erase(it);
+                    removed_ready_buckets.push_back(bucket_id);
+                }
+                if (!removed_ready_buckets.empty()) {
+                    PublishBucketIdSnapshotLocked();
+                }
+            }
+        }
+        if (update.bucket_allocation_timeout_ms.has_value()) {
+            bucket_allocation_timeout_ms_.store(
+                *update.bucket_allocation_timeout_ms,
+                std::memory_order_release);
+        }
+        if (update.eviction_high_watermark.has_value()) {
+            eviction_high_watermark_ = *update.eviction_high_watermark;
+        }
+        if (update.eviction_low_watermark.has_value()) {
+            eviction_low_watermark_ = *update.eviction_low_watermark;
+        }
+        if (update.eviction_check_interval_seconds.has_value()) {
+            eviction_check_interval_seconds_.store(
+                *update.eviction_check_interval_seconds,
+                std::memory_order_release);
+        }
+        // A larger ready target needs worker wakeups; a cleared creation
+        // backoff lets them run on the next refill request.
+        if (ready_bucket_target_ > previous_ready_target) {
+            bucket_creation_retry_after_ =
+                std::chrono::steady_clock::time_point::min();
+        }
+        UpdateBucketPoolMetricsLocked();
+        applied.ready_bucket_target = static_cast<int64_t>(ready_bucket_target_);
+        applied.bucket_allocation_timeout_ms =
+            bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
+        applied.eviction_high_watermark = eviction_high_watermark_;
+        applied.eviction_low_watermark = eviction_low_watermark_;
+        applied.eviction_check_interval_seconds =
+            eviction_check_interval_seconds_.load(std::memory_order_acquire);
+    }
+
+    for (const int64_t bucket_id : removed_ready_buckets) {
+        DeleteBucketFiles(bucket_id);
+    }
+    bucket_pool_cv_.notify_all();
+    LOG(INFO) << "Dynamic DFS bucket tuning applied"
+              << ", ready_bucket_target=" << previous.ready_bucket_target.value_or(0)
+              << "->" << applied.ready_bucket_target.value_or(0)
+              << ", bucket_allocation_timeout_ms="
+              << previous.bucket_allocation_timeout_ms.value_or(0) << "->"
+              << applied.bucket_allocation_timeout_ms.value_or(0)
+              << ", eviction_high_watermark="
+              << previous.eviction_high_watermark.value_or(0.0) << "->"
+              << applied.eviction_high_watermark.value_or(0.0)
+              << ", eviction_low_watermark="
+              << previous.eviction_low_watermark.value_or(0.0) << "->"
+              << applied.eviction_low_watermark.value_or(0.0)
+              << ", eviction_check_interval_seconds="
+              << previous.eviction_check_interval_seconds.value_or(0) << "->"
+              << applied.eviction_check_interval_seconds.value_or(0)
+              << ", removed_ready_buckets=" << removed_ready_buckets.size();
+    return previous;
 }
 
 size_t ImmutableBucketAllocator::GetBucketCount() const {

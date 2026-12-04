@@ -12850,6 +12850,9 @@ void MasterService::DfsEvictionThreadFunc() {
                         std::memory_order_acquire)) {
                     bucket_allocator_->FlushDirtyMetadata();
                 }
+                // A runtime change of the check interval takes effect here,
+                // one tick after the previous deadline: the new value is read
+                // when the next deadline is computed.
                 next_dfs_eviction_time =
                     std::chrono::steady_clock::now() +
                     dfs_allocator_->GetEvictionCheckInterval();

@@ -970,6 +970,54 @@ tl::expected<uint8_t, ErrorCode> MasterService::SetDfsFilterMode(
     return old_value;
 }
 
+tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+MasterService::GetDfsBucketTuning() const {
+    if (!bucket_allocator_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    const auto current = bucket_allocator_->GetRuntimeTuning();
+    DfsBucketTuning tuning;
+    tuning.ready_bucket_count = current.ready_bucket_target;
+    tuning.bucket_allocation_timeout_ms = current.bucket_allocation_timeout_ms;
+    tuning.eviction_high_watermark = current.eviction_high_watermark;
+    tuning.eviction_low_watermark = current.eviction_low_watermark;
+    tuning.eviction_check_interval_seconds =
+        current.eviction_check_interval_seconds;
+    return tuning;
+}
+
+tl::expected<MasterService::DfsBucketTuning, ErrorCode>
+MasterService::SetDfsBucketTuning(const DfsBucketTuning& update) {
+    if (!bucket_allocator_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    ImmutableBucketAllocator::RuntimeTuning allocator_update;
+    allocator_update.ready_bucket_target = update.ready_bucket_count;
+    allocator_update.bucket_allocation_timeout_ms =
+        update.bucket_allocation_timeout_ms;
+    allocator_update.eviction_high_watermark = update.eviction_high_watermark;
+    allocator_update.eviction_low_watermark = update.eviction_low_watermark;
+    allocator_update.eviction_check_interval_seconds =
+        update.eviction_check_interval_seconds;
+
+    auto previous = bucket_allocator_->ApplyRuntimeTuning(allocator_update);
+    if (!previous) return tl::make_unexpected(previous.error());
+
+    DfsBucketTuning old_tuning;
+    old_tuning.ready_bucket_count = previous->ready_bucket_target;
+    old_tuning.bucket_allocation_timeout_ms =
+        previous->bucket_allocation_timeout_ms;
+    old_tuning.eviction_high_watermark = previous->eviction_high_watermark;
+    old_tuning.eviction_low_watermark = previous->eviction_low_watermark;
+    old_tuning.eviction_check_interval_seconds =
+        previous->eviction_check_interval_seconds;
+    return old_tuning;
+}
+
+bool MasterService::UsesDfsBucketCreateWorkers() const {
+    return bucket_allocator_ && bucket_allocator_->HasBucketCreateWorkers();
+}
+
 bool MasterService::IsReplicaReadableForGet(const Replica& replica) const {
     if (!replica.is_completed() || !replica.is_available() ||
         IsAwaitingRemount(replica)) return false;
