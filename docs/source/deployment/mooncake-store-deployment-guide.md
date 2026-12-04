@@ -990,15 +990,39 @@ The `hf3fs` adapter requires Mooncake to be built with `USE_3FS=ON`. Use
 `MOONCAKE_DFS_FS_ADAPTER=posix` for development and integration testing on a
 regular shared filesystem.
 
-For bucket storage, `MOONCAKE_DFS_ALLOWED_FS_TYPES` selects the exact Linux
+For bucket storage, the Master validates mounts through the shared C++
+`CheckDfsMount` interface, also available as
+`mooncake.store.check_dfs_mount(root)` returning `(status, reason)` where status
+is `PRESENT`, `MISSING`, or `ERROR`. Each call reads fresh mount information.
+The Master identifies the opened root descriptor's actual mount by its Linux
+mount ID, including the filesystem type and source. The Python entry point
+selects the deepest ancestor mount from `/proc/mounts`; for repeated records at
+the same mount point, the last record wins. A parent mount never supplies
+health evidence for a nested mount.
+
+When the selected mount is `parastor`, `storage`, `kingstorage`, `hdcfs`, or
+`storage_uni`, validation requires evidence for exactly its source in
+`/proc/storage/<number>/<cache>/sysname`: the trimmed sysname plus `_` plus the
+cache name must equal the selected source. Entries named `dcache`, `icache`,
+`param`, and `pgcache` are excluded. Missing evidence fails validation without
+accessing the DFS data path. Thus a healthy vendor mount at `/dfs` cannot mask a
+local or unhealthy vendor mount at `/dfs/path`.
+
+For other filesystems, `MOONCAKE_DFS_ALLOWED_FS_TYPES` selects the exact Linux
 filesystem types permitted for root identity publication. It defaults to
-`storage,kingstorage`; a comma-separated override replaces that list. The Master
-opens the root directory and checks that descriptor's filesystem before creating
-an identity file. Temporary-file creation, publication without replacement,
-cleanup, and directory sync use the same directory descriptor. The configured
-path's filesystem and identity are checked again before proceeding. An allowed
-filesystem can recover after its device number changes, using the existing root
-recovery checks.
+`parastor,storage,kingstorage,hdcfs,storage_uni`; a comma-separated override
+replaces that list. The Master checks the opened root descriptor's filesystem
+before creating an identity file. Before and after identity publication, the
+path must still resolve to the descriptor's mount ID. Temporary-file creation,
+publication without
+replacement, cleanup, and directory sync use the same directory descriptor.
+The configured path's mount health and identity are checked again before
+proceeding. An allowed filesystem can recover after its device number changes,
+using the existing root recovery checks.
+
+SGLang delegates mount inspection to this interface. With older Mooncake wheels
+that do not export it, SGLang treats mount inspection as successful and retains
+its DFS I/O health probes.
 
 A ready Master publishes its identity and bucket epoch through the existing
 heartbeat. Surviving clients adopt the new identity, validate their local shared
