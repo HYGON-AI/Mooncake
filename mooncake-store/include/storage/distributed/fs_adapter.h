@@ -20,6 +20,11 @@
 
 namespace mooncake {
 
+// Alignment required by the POSIX O_DIRECT paths used by DFS reads, writes,
+// and health probes. Keep this contract in the shared adapter header so the
+// backend and POSIX adapter cannot drift apart.
+inline constexpr uint64_t kDfsDirectIoAlignment = 4096;
+
 struct FileInfo {
     std::string name;
     size_t size;
@@ -232,6 +237,29 @@ class FileSystemAdapter {
     virtual tl::expected<size_t, ErrorCode> ReadAt(int /*fd*/, iovec* /*iov*/,
                                                    int /*iovcnt*/,
                                                    int64_t /*offset*/) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // Open a new file for a direct-I/O write probe. The caller owns the fd and
+    // must provide aligned buffers and lengths to DirectWriteAt.
+    virtual tl::expected<int, ErrorCode> OpenFileDirectReadWrite(
+        const std::string& /*path*/) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // Open a direct-I/O read-write handle for an existing bucket file. Adapters
+    // without O_DIRECT semantics must leave this unimplemented so the caller
+    // stays on its buffered path instead of mixing a direct marker with
+    // buffered I/O.
+    virtual tl::expected<int, ErrorCode> OpenFileDirectReadWriteExisting(
+        const std::string& /*path*/) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // The default reports NOT_SUPPORTED (rather than forwarding to WriteAt) so
+    // an adapter cannot silently pair a direct handle with buffered writes.
+    virtual tl::expected<size_t, ErrorCode> DirectWriteAt(
+        int /*fd*/, const iovec* /*iov*/, int /*iovcnt*/, int64_t /*offset*/) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 

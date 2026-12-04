@@ -239,6 +239,7 @@ class DistributedStorageBackend
         std::string path;
         int fd = -1;
         FileSystemAdapter* adapter = nullptr;
+        bool direct_write = false;
 
         ~OpenFileHandle() {
             if (fd >= 0 && adapter != nullptr) {
@@ -267,6 +268,7 @@ class DistributedStorageBackend
         int fd = -1;
         std::mutex* mutex = nullptr;
         bool direct_read = false;
+        bool direct_write = false;
         std::shared_ptr<OpenFileHandle> keepalive;
     };
 
@@ -291,6 +293,15 @@ class DistributedStorageBackend
 
     tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
         int64_t bucket_id, const UUID& epoch);
+    tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
+    GetOrOpenBucketBuffered(int64_t bucket_id, const UUID& epoch);
+
+    // Applies the POSIX write-context ioctl (skip per-write mtime, keep range
+    // locks) to a freshly opened bucket fd, honoring the once-per-epoch
+    // capability decision. Returns MOONCAKE_EXT_STATUS_OK when applied, a
+    // MOONCAKE_EXT_STATUS_* reason when not, or IO_ERROR for a hard fd error.
+    // Non-POSIX adapters always report NOT_SUPPORTED.
+    int ApplyBucketWriteContext(int fd);
 
     /**
      * @brief Open/cache the buffered read handle for a bucket data file.
@@ -395,6 +406,8 @@ class DistributedStorageBackend
         bucket_id_cache_;
     std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
         bucket_id_direct_cache_;
+    std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
+        bucket_id_direct_write_cache_;
     // Buffered read handles, used only when the POSIX write context is on so a
     // read never inherits the write handle's ioctl. Empty (and unused) when the
     // feature is off, where reads keep sharing bucket_id_cache_.

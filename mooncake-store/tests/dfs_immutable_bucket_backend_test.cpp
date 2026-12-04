@@ -460,6 +460,52 @@ class FaultyPosixFsAdapter : public PosixFsAdapter {
     std::atomic<size_t> short_write_bytes_{0};
 };
 
+// Counts direct-write opens and writes, and can force the direct open to fail
+// as an unsupported adapter would, to exercise the failure path.
+//
+// The "direct" handle here is a normal buffered fd on purpose: this suite only
+// verifies the backend's routing and fallback logic, and real O_DIRECT is not
+// available everywhere (e.g. macOS), so using it would make the assertions
+// platform-dependent.
+class DirectWriteTrackingAdapter : public PosixFsAdapter {
+   public:
+    void DisableDirectWriteOpen() { direct_write_disabled_.store(true); }
+    int DirectWriteOpens() const { return direct_write_opens_.load(); }
+    int DirectWriteCalls() const { return direct_write_calls_.load(); }
+    int BufferedWriteCalls() const { return buffered_write_calls_.load(); }
+
+    tl::expected<int, ErrorCode> OpenFileDirectReadWriteExisting(
+        const std::string& path) override {
+        ++direct_write_opens_;
+        if (direct_write_disabled_.load()) {
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        }
+        return PosixFsAdapter::OpenFileReadWriteExisting(path);
+    }
+
+    tl::expected<size_t, ErrorCode> DirectWriteAt(int fd, const iovec* iov,
+                                                  int iovcnt,
+                                                  int64_t offset) override {
+        ++direct_write_calls_;
+        // Route through the buffered write: the fd is not really O_DIRECT, but
+        // the backend still treats it as a direct target.
+        return PosixFsAdapter::WriteAt(fd, iov, iovcnt, offset);
+    }
+
+    tl::expected<size_t, ErrorCode> WriteAt(int fd, const iovec* iov,
+                                            int iovcnt,
+                                            int64_t offset) override {
+        ++buffered_write_calls_;
+        return PosixFsAdapter::WriteAt(fd, iov, iovcnt, offset);
+    }
+
+   private:
+    std::atomic<bool> direct_write_disabled_{false};
+    std::atomic<int> direct_write_opens_{0};
+    std::atomic<int> direct_write_calls_{0};
+    std::atomic<int> buffered_write_calls_{0};
+};
+
 DistributedStorageConfig MakeBucketConfig(const std::string& fsdir) {
     DistributedStorageConfig config;
     config.fsdir = fsdir;
@@ -476,6 +522,9 @@ DistributedStorageConfig MakeBucketConfig(const std::string& fsdir) {
     config.eviction_check_interval = std::chrono::seconds(1);
     config.shard_count = 1;
     config.shard_capacity = kBucketCapacity;
+    // Fault-injection adapters override WriteAt/OpenFileReadWriteExisting; keep
+    // those tests on the buffered path so injected failures stay observable.
+    config.direct_write_enabled = false;
     return config;
 }
 
@@ -1519,6 +1568,118 @@ TEST(DistributedStorageBackendRootTest,
     EXPECT_EQ(std::distance(std::filesystem::directory_iterator(root.path()),
                             std::filesystem::directory_iterator{}),
               1);
+}
+
+// Exercises the direct-write path end to end: a DIO-enabled POSIX bucket config
+// must route writes through DirectWriteAt, and direct-open failure must fail the
+// write instead of falling back to buffered I/O.
+class DfsBucketDirectWriteTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        tmp_ = std::make_unique<BucketTempDir>("dfs_bucket_direct_write");
+        config_ = MakeBucketConfig(tmp_->path());
+        config_.direct_write_enabled = true;
+
+        allocator_ = std::make_unique<ImmutableBucketAllocator>();
+        ASSERT_TRUE(allocator_->Init(config_).has_value());
+
+        FileStorageConfig file_config;
+        file_config.storage_backend_type = StorageBackendType::kDistributed;
+        file_config.storage_filepath = tmp_->path();
+
+        auto adapter = std::make_unique<DirectWriteTrackingAdapter>();
+        adapter_ = adapter.get();
+        backend_ = MakeTestBackend(file_config, config_, std::move(adapter));
+        ASSERT_TRUE(backend_->Init().has_value());
+    }
+
+    void TearDown() override {
+        backend_.reset();
+        allocator_.reset();
+        tmp_.reset();
+    }
+
+    DistributedFSDescriptor WriteObject(const std::string& key,
+                                        const std::string& value) {
+        auto desc = allocator_->Allocate(key, value.size());
+        EXPECT_TRUE(desc.has_value());
+        if (!desc) return {};
+        std::vector<Slice> slices{
+            {const_cast<char*>(value.data()), value.size()}};
+        auto results = backend_->BatchWrite({{key, *desc, slices}});
+        EXPECT_EQ(results.size(), 1u);
+        EXPECT_TRUE(results[0].has_value());
+        EXPECT_TRUE(allocator_->MarkCommitted(key, *desc));
+        return *desc;
+    }
+
+    std::string ReadObject(const std::string& key,
+                           const DistributedFSDescriptor& desc) {
+        std::string out(desc.object_size, '\0');
+        std::vector<Slice> slices{{out.data(), out.size()}};
+        auto results = backend_->BatchRead({{key, desc, slices}});
+        EXPECT_EQ(results.size(), 1u);
+        EXPECT_TRUE(results[0].has_value());
+        return out;
+    }
+
+    std::unique_ptr<BucketTempDir> tmp_;
+    DistributedStorageConfig config_;
+    std::unique_ptr<ImmutableBucketAllocator> allocator_;
+    std::shared_ptr<DistributedStorageBackend> backend_;
+    DirectWriteTrackingAdapter* adapter_ = nullptr;
+};
+
+TEST_F(DfsBucketDirectWriteTest, WritesThroughDirectHandleAndReadsBack) {
+    // DfeProvider is a process-wide singleton; when it is loaded the write goes
+    // through the provider's merged path instead of the adapter, so this
+    // backend-to-adapter routing test only applies to a no-provider run.
+    if (mooncake::ext::DfeProvider::Instance().available()) {
+        GTEST_SKIP() << "DFE provider loaded; run without MOONCAKE_EXT_DIR";
+    }
+    const std::string key = "direct_write_roundtrip";
+    const std::string value(4096, 'D');
+    const auto desc = WriteObject(key, value);
+    ASSERT_EQ(desc.object_size, value.size());
+
+    EXPECT_GT(adapter_->DirectWriteCalls(), 0);
+    EXPECT_EQ(adapter_->BufferedWriteCalls(), 0);
+    EXPECT_EQ(ReadObject(key, desc), value);
+}
+
+TEST_F(DfsBucketDirectWriteTest, FailsWhenDirectUnsupported) {
+    // The adapter open path is bypassed by the provider, so this failure-routing
+    // test is only meaningful without a loaded DFE provider.
+    if (mooncake::ext::DfeProvider::Instance().available()) {
+        GTEST_SKIP() << "DFE provider loaded; run without MOONCAKE_EXT_DIR";
+    }
+    adapter_->DisableDirectWriteOpen();
+
+    const std::string key = "direct_write_unsupported";
+    const std::string value(4096, 'F');
+    auto desc = allocator_->Allocate(key, value.size());
+    ASSERT_TRUE(desc.has_value());
+    std::vector<Slice> slices{
+        {const_cast<char*>(value.data()), value.size()}};
+    auto results = backend_->BatchWrite({{key, *desc, slices}});
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_FALSE(results[0].has_value());
+    EXPECT_EQ(results[0].error(), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(adapter_->DirectWriteCalls(), 0);
+    EXPECT_EQ(adapter_->BufferedWriteCalls(), 0);
+
+    // Direct-open failure is not latched: every request fails fast and tells
+    // the operator to disable DIO and restart the client.
+    const int opens_after_first = adapter_->DirectWriteOpens();
+    auto second_desc = allocator_->Allocate("direct_write_unsupported_2",
+                                            value.size());
+    ASSERT_TRUE(second_desc.has_value());
+    results = backend_->BatchWrite({{"direct_write_unsupported_2", *second_desc,
+                                      slices}});
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_FALSE(results[0].has_value());
+    EXPECT_EQ(results[0].error(), ErrorCode::NOT_SUPPORTED);
+    EXPECT_GT(adapter_->DirectWriteOpens(), opens_after_first);
 }
 
 namespace {

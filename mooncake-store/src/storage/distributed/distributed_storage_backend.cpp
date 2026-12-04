@@ -309,7 +309,7 @@ DistributedStorageBackend::ResolveTarget(
     // BUCKET mode needs no per-fd lock: the allocator hands each object a
     // unique, non-overlapping on-disk range, so concurrent writers and readers
     // never touch the same bytes.
-    return ResolvedTarget{shared->fd, nullptr, direct_read, shared};
+    return ResolvedTarget{shared->fd, nullptr, direct_read, shared->direct_write, shared};
 }
 
 tl::expected<int64_t, ErrorCode> DistributedStorageBackend::BatchOffload(
