@@ -252,7 +252,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      * be positive while no creation workers exist, or with
      * UNAVAILABLE_IN_CURRENT_STATUS while the allocator is not initialized:
      * nothing would refill the ready pool and every allocation would wait out
-     * its deadline.     *
+     * its deadline.
+     *
      * On any rejection nothing is applied.
      */
     tl::expected<RuntimeTuningResult, ErrorCode> ApplyRuntimeTuning(
@@ -604,11 +605,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     // Ensures an active bucket exists with at least `required` bytes free.
     // Pool waits share the batch deadline. Synchronous filesystem creation and
-    // metadata flushes are not interrupted by this deadline.
+    // metadata flushes are not interrupted by this deadline. `batch_timeout_ms`
+    // is the budget BatchAllocate snapshotted when it computed `deadline`; the
+    // timeout log reports it so the message matches the wait that actually
+    // happened, even if the tunable value changed mid-batch.
     tl::expected<BucketPtr, ErrorCode> EnsureActiveBucket(
         std::unique_lock<std::mutex>& lock, uint64_t required,
         std::chrono::steady_clock::time_point deadline,
-        uint64_t allocation_alignment = 0);
+        uint64_t allocation_alignment = 0, int64_t batch_timeout_ms = 0);
 
     void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
     void RemoveFromLruLocked(int64_t bucket_id);
@@ -650,9 +654,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::unique_ptr<FileSystemAdapter> fs_adapter_;
 
     uint64_t bucket_capacity_ = 0;
-    static constexpr int64_t kMaxRuntimeBucketAllocationTimeoutMs =
-        10 * 60 * 1000;
-    static constexpr int64_t kMaxRuntimeEvictionIntervalSeconds = 60 * 60;
     uint64_t alignment_ = 4096;
     // Batch boundary reported by the private extension and validated against the
     // bucket geometry at Init(). Zero keeps the baseline per-key layout.
@@ -674,8 +675,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     // setter never needs mutex_.
     std::atomic<int64_t> eviction_check_interval_seconds_{5};
     // Number of bucket creation workers started at Init(). Zero means the
-    // synchronous creation path is the only one available, so ready_bucket_target
-    // cannot be re-enabled at runtime.
+    // synchronous creation path is the only one available, so
+    // ready_bucket_target cannot be re-enabled at runtime.
     std::atomic<size_t> bucket_create_worker_count_{0};
     std::atomic<bool> provider_seal_notification_enabled_{false};
     bool bucket_recovery_enabled_ = false;

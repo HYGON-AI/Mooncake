@@ -26,6 +26,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "allocator.h"
+#include "config/distributed_storage_config.h"
 #include "ha_metric_manager.h"
 #include "master_metric_manager.h"
 #include "runtime_log_config.h"
@@ -38,9 +39,6 @@ namespace mooncake {
 const uint64_t kMetricReportIntervalSeconds = 10;
 
 namespace {
-
-constexpr int64_t kMaxDfsBucketAllocationTimeoutMs = 10 * 60 * 1000;
-constexpr int64_t kMaxDfsEvictionIntervalSeconds = 60 * 60;
 
 std::string AppendMetricSections(std::string primary, std::string secondary) {
     if (!primary.empty() && primary.back() != '\n') {
@@ -509,16 +507,18 @@ ParseDfsBucketTuningBody(coro_http::coro_http_request& req) {
     if (request.bucket_allocation_timeout_ms.has_value() &&
         (*request.bucket_allocation_timeout_ms <= 0 ||
          *request.bucket_allocation_timeout_ms >
-             kMaxDfsBucketAllocationTimeoutMs)) {
+             kMaxDfsRuntimeBucketAllocationTimeoutMs)) {
         return tl::make_unexpected(
-            "bucket_allocation_timeout_ms must be in (0, 600000]");
+            "bucket_allocation_timeout_ms must be in (0, " +
+            std::to_string(kMaxDfsRuntimeBucketAllocationTimeoutMs) + "]");
     }
     if (request.eviction_check_interval_seconds.has_value() &&
         (*request.eviction_check_interval_seconds <= 0 ||
          *request.eviction_check_interval_seconds >
-             kMaxDfsEvictionIntervalSeconds)) {
+             kMaxDfsRuntimeEvictionIntervalSeconds)) {
         return tl::make_unexpected(
-            "eviction_check_interval_seconds must be in (0, 3600]");
+            "eviction_check_interval_seconds must be in (0, " +
+            std::to_string(kMaxDfsRuntimeEvictionIntervalSeconds) + "]");
     }
     const auto valid_watermark = [](double value) {
         return value >= 0.0 && value <= 1.0;

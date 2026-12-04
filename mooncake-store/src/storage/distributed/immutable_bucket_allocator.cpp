@@ -1215,7 +1215,7 @@ tl::expected<ImmutableBucketAllocator::BucketPtr, ErrorCode>
 ImmutableBucketAllocator::EnsureActiveBucket(
     std::unique_lock<std::mutex>& lock, uint64_t required,
     std::chrono::steady_clock::time_point deadline,
-    uint64_t allocation_alignment) {
+    uint64_t allocation_alignment, int64_t batch_timeout_ms) {
     if (required > bucket_capacity_) {
         // Refuse rather than spill across buckets: the caller asked for one
         // contiguous region and no bucket can ever satisfy it.
@@ -1227,8 +1227,13 @@ ImmutableBucketAllocator::EnsureActiveBucket(
 
     std::optional<std::chrono::steady_clock::time_point> rollover_started;
     bool pool_exhaustion_recorded = false;
-    const auto timeout_ms = bucket_allocation_timeout_ms_.load(
-        std::memory_order_acquire);
+    // Report the budget the caller's deadline was computed from. Falling back
+    // to the live value keeps direct callers (and 0-initialised default) from
+    // logging a meaningless zero.
+    const int64_t timeout_ms =
+        batch_timeout_ms > 0
+            ? batch_timeout_ms
+            : bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
     const auto timed_out = [&]() {
         static DfsLogLimiter timeout_log_limiter;
         if (auto suppressed = timeout_log_limiter.ShouldLog()) {
@@ -1624,11 +1629,12 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
     const std::vector<BatchAllocateRequest>& requests) {
     // Never restart the wait budget on wakeup, a new key, or bucket rollover.
     // The timeout is snapshotted once, so a concurrent tuning update only
-    // affects the next BatchAllocate call.
+    // affects the next BatchAllocate call, and the timeout log reports the
+    // value this batch actually used.
+    const int64_t batch_timeout_ms =
+        bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
     const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(
-                              bucket_allocation_timeout_ms_.load(
-                                  std::memory_order_acquire));
+                          std::chrono::milliseconds(batch_timeout_ms);
     std::vector<BatchAllocateResult> results;
     results.reserve(requests.size());
     for (const auto& request : requests) {
@@ -1736,8 +1742,9 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
             fail_remaining(index + 1);
             break;
         }
-        auto bucket_result =
-            EnsureActiveBucket(lock, object_layout->aligned_size, deadline);
+        auto bucket_result = EnsureActiveBucket(
+            lock, object_layout->aligned_size, deadline,
+            /*allocation_alignment=*/0, batch_timeout_ms);
         if (!bucket_result) {
             // Global failure: no active bucket can be created or found, so
             // remaining keys will fail the same way. Mark them and stop.
@@ -1778,7 +1785,7 @@ std::vector<BatchAllocateResult> ImmutableBucketAllocator::BatchAllocate(
                 // the old bucket available for smaller allocations.
                 bucket_result = EnsureActiveBucket(
                     lock, object_layout->aligned_size, deadline,
-                    dfe_batch_alignment_);
+                    dfe_batch_alignment_, batch_timeout_ms);
                 if (!bucket_result) {
                     results[index].success = false;
                     results[index].descriptor = DistributedFSDescriptor{};
@@ -2203,13 +2210,13 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
     if (update.bucket_allocation_timeout_ms.has_value() &&
         (*update.bucket_allocation_timeout_ms <= 0 ||
          *update.bucket_allocation_timeout_ms >
-             kMaxRuntimeBucketAllocationTimeoutMs)) {
+             kMaxDfsRuntimeBucketAllocationTimeoutMs)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (update.eviction_check_interval_seconds.has_value() &&
         (*update.eviction_check_interval_seconds <= 0 ||
          *update.eviction_check_interval_seconds >
-             kMaxRuntimeEvictionIntervalSeconds)) {
+             kMaxDfsRuntimeEvictionIntervalSeconds)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const auto valid_watermark = [](double value) {
@@ -2231,7 +2238,8 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
-        previous.ready_bucket_target = static_cast<int64_t>(ready_bucket_target_);
+        previous.ready_bucket_target =
+            static_cast<int64_t>(ready_bucket_target_);
         previous.bucket_allocation_timeout_ms =
             bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
         previous.eviction_high_watermark = eviction_high_watermark_;
@@ -2250,7 +2258,10 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
         }
 
         const size_t previous_ready_target = ready_bucket_target_;
+        // max_bucket_count_ <= 0 means unlimited, so it cannot bound the
+        // ready target. Only a positive cap imposes a ceiling.
         if (update.ready_bucket_target.has_value() &&
+            max_bucket_count_ > 0 &&
             *update.ready_bucket_target > max_bucket_count_) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
@@ -2258,9 +2269,10 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
             *update.ready_bucket_target > 0 &&
             (bucket_create_worker_count_.load(std::memory_order_acquire) == 0 ||
              stop_bucket_workers_)) {
-            // Keep the worker-availability check under mutex_: StopBucketWorkers
-            // changes both flags under this lock, so a concurrent update cannot
-            // enable a ready pool after its workers have started shutting down.
+            // Keep the worker-availability check under mutex_:
+            // StopBucketWorkers changes both flags under this lock, so a
+            // concurrent update cannot enable a ready pool after its workers
+            // have started shutting down.
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
         }
@@ -2291,7 +2303,8 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
                 std::chrono::steady_clock::time_point::min();
         }
         UpdateBucketPoolMetricsLocked();
-        applied.ready_bucket_target = static_cast<int64_t>(ready_bucket_target_);
+        applied.ready_bucket_target =
+            static_cast<int64_t>(ready_bucket_target_);
         applied.bucket_allocation_timeout_ms =
             bucket_allocation_timeout_ms_.load(std::memory_order_acquire);
         applied.eviction_high_watermark = eviction_high_watermark_;
@@ -2302,7 +2315,8 @@ ImmutableBucketAllocator::ApplyRuntimeTuning(const RuntimeTuning& update) {
 
     bucket_pool_cv_.notify_all();
     LOG(INFO) << "Dynamic DFS bucket tuning applied"
-              << ", ready_bucket_target=" << previous.ready_bucket_target.value_or(0)
+              << ", ready_bucket_target="
+              << previous.ready_bucket_target.value_or(0)
               << "->" << applied.ready_bucket_target.value_or(0)
               << ", bucket_allocation_timeout_ms="
               << previous.bucket_allocation_timeout_ms.value_or(0) << "->"

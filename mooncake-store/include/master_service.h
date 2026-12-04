@@ -179,7 +179,7 @@ class MasterService {
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
 
     /**
-     * @brief Runtime-tunable DFS bucket allocator knobs exposed over admin HTTP.
+     * @brief Runtime-tunable DFS bucket allocator knobs.
      *
      * Every field is optional; an unset field keeps its current value. Fields
      * are validated together (low < high watermark) before any of them is
@@ -1883,6 +1883,10 @@ class MasterService {
 
     std::mutex dfs_runtime_tuning_mutex_;
     std::optional<DfsBucketTuning> dfs_runtime_tuning_;
+    // Set by the admin max_bucket_count endpoint. Replayed onto a rebuilt
+    // allocator so a root replacement does not silently restore the startup
+    // value. Guarded by dfs_runtime_tuning_mutex_.
+    std::optional<int64_t> dfs_runtime_max_bucket_count_;
 
     // Eviction thread related members
     std::thread eviction_thread_;

@@ -3831,6 +3831,38 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningRejectsWhenAllocatorRetired) {
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
+TEST(ImmutableBucketAllocatorTest, RuntimeTuningReadyTargetWithUnlimitedMax) {
+    TempDir tmp("bucket_tuning_unlimited_max");
+    ImmutableBucketAllocator alloc;
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 2;
+    config.bucket_create_concurrency = 1;
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_TRUE(alloc.HasBucketCreateWorkers());
+
+    // max_bucket_count 0 means unlimited, so it must not cap the ready target.
+    // Treating it as a numeric ceiling would reject every positive value.
+    EXPECT_EQ(alloc.SetMaxBucketCount(0), 8);
+    ImmutableBucketAllocator::RuntimeTuning grow;
+    grow.ready_bucket_target = 6;
+    auto grown = alloc.ApplyRuntimeTuning(grow);
+    ASSERT_TRUE(grown.has_value()) << toString(grown.error());
+    EXPECT_EQ(grown->current.ready_bucket_target.value_or(-1), 6);
+
+    // A positive cap still bounds the ready target.
+    EXPECT_EQ(alloc.SetMaxBucketCount(4), 0);
+    ImmutableBucketAllocator::RuntimeTuning too_large;
+    too_large.ready_bucket_target = 5;
+    auto rejected = alloc.ApplyRuntimeTuning(too_large);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+
+    // At the cap itself the update is accepted; only crossing it is rejected.
+    ImmutableBucketAllocator::RuntimeTuning at_cap;
+    at_cap.ready_bucket_target = 4;
+    EXPECT_TRUE(alloc.ApplyRuntimeTuning(at_cap).has_value());
+}
+
 TEST(ImmutableBucketAllocatorTest, RuntimeTuningShrinksReadyPool) {
     TempDir tmp("bucket_tuning_ready_shrink");
     ImmutableBucketAllocator alloc;
@@ -3846,12 +3878,33 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningShrinksReadyPool) {
 
     ImmutableBucketAllocator::RuntimeTuning shrink;
     shrink.ready_bucket_target = 1;
+    // Snapshot the on-disk footprint before shrinking so the assertion below
+    // can tell "kept" apart from "deleted later in the background".
+    const size_t buckets_before = alloc.GetBucketCount();
+    ASSERT_GE(buckets_before, 2u);
+
     auto previous = alloc.ApplyRuntimeTuning(shrink);
     ASSERT_TRUE(previous.has_value()) << toString(previous.error());
     EXPECT_EQ(previous->previous.ready_bucket_target.value_or(-1), 2);
     EXPECT_EQ(previous->current.ready_bucket_target.value_or(-1), 1);
     EXPECT_EQ(alloc.GetRuntimeTuning().ready_bucket_target.value_or(-1), 1);
-    EXPECT_GE(alloc.GetBucketCount(), 2u);
+
+    // Shrinking the target must not delete anything. Both the in-memory bucket
+    // count and the files on disk stay exactly as they were, which is what
+    // separates "keep and let allocation consume them" from "delete the
+    // surplus immediately".
+    EXPECT_EQ(alloc.GetBucketCount(), buckets_before);
+    for (int64_t bucket_id = 0;
+         bucket_id < static_cast<int64_t>(buckets_before); ++bucket_id) {
+        EXPECT_TRUE(std::filesystem::exists(BucketDataFile(tmp, bucket_id)))
+            << "bucket " << bucket_id << " data file was removed by shrink";
+    }
+
+    // Allocation still consumes from the retained ready pool, so the surplus is
+    // usable rather than orphaned.
+    auto desc = alloc.Allocate("post_shrink_key", 4096);
+    ASSERT_TRUE(desc.has_value()) << toString(desc.error());
+    EXPECT_EQ(alloc.GetBucketCount(), buckets_before);
 }
 
 }  // namespace mooncake::test

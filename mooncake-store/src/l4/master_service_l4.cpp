@@ -635,7 +635,13 @@ bool MasterService::RecoverDfsRootAfterReplacement(
     }
 
     std::unique_ptr<ImmutableBucketAllocator> replacement_allocator;
+    std::unique_lock<std::mutex> runtime_tuning_lock(
+        dfs_runtime_tuning_mutex_, std::defer_lock);
     if (root_lost_data) {
+        // Serialize the full replacement transaction with runtime tuning. A
+        // PUT must not apply to the retired allocator after this snapshot is
+        // taken but before the replacement is published.
+        runtime_tuning_lock.lock();
         if (bucket_allocator_ == nullptr) {
             LOG(ERROR) << "Automatic DFS root replacement recovery currently "
                           "requires the bucket allocator, root="
@@ -643,10 +649,21 @@ bool MasterService::RecoverDfsRootAfterReplacement(
             return false;
         }
         auto config = DistributedStorageConfig::FromEnvironment();
-        std::optional<DfsBucketTuning> runtime_tuning;
-        {
-            std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
-            runtime_tuning = dfs_runtime_tuning_;
+        std::optional<DfsBucketTuning> runtime_tuning = dfs_runtime_tuning_;
+        std::optional<int64_t> runtime_max_bucket_count =
+            dfs_runtime_max_bucket_count_;
+        // Apply overrides to `config` before Init() rather than calling the
+        // setters afterwards: SetMaxBucketCount runs the ready-bucket trimming
+        // path, which deletes files. Restoring the value through the config
+        // keeps recovery free of that side effect.
+        //
+        // Only a positive override is replayed. The allocator treats a
+        // non-positive cap as "unlimited", but ValidateForBucketAllocator()
+        // rejects it at Init(), so writing 0 here would turn a recoverable
+        // situation into a failed rebuild. The startup value stays in effect
+        // instead, which is the closest valid approximation.
+        if (runtime_max_bucket_count && *runtime_max_bucket_count > 0) {
+            config.max_bucket_count = *runtime_max_bucket_count;
         }
         if (runtime_tuning) {
             if (runtime_tuning->ready_bucket_count) {
@@ -725,6 +742,9 @@ bool MasterService::RecoverDfsRootAfterReplacement(
         std::lock_guard<std::mutex> epoch_lock(dfs_epoch_mutex_);
         dfs_snapshot_epoch_ = new_epoch;
         enable_dfs_.store(true, std::memory_order_release);
+    }
+    if (runtime_tuning_lock.owns_lock()) {
+        runtime_tuning_lock.unlock();
     }
     RefreshDfsMetrics();
     LOG(WARNING) << "Recovered replacement DFS root, root=" << root
@@ -960,10 +980,15 @@ void MasterService::ProcessInvalidatedDfsBucketsForTesting() {
 
 tl::expected<int64_t, ErrorCode> MasterService::SetDfsMaxBucketCount(
     int64_t new_max_bucket_count) {
-    if (!bucket_allocator_) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    std::lock_guard<std::mutex> runtime_tuning_lock(
+        dfs_runtime_tuning_mutex_);
+    if (!bucket_allocator_ || !bucket_allocator_->IsInitialized()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    return bucket_allocator_->SetMaxBucketCount(new_max_bucket_count);
+    const int64_t previous =
+        bucket_allocator_->SetMaxBucketCount(new_max_bucket_count);
+    dfs_runtime_max_bucket_count_ = new_max_bucket_count;
+    return previous;
 }
 
 tl::expected<uint32_t, ErrorCode> MasterService::SetDfsHeartbeatInterval(
@@ -1015,6 +1040,8 @@ MasterService::GetDfsBucketTuning() const {
 
 tl::expected<MasterService::DfsBucketTuningResult, ErrorCode>
 MasterService::SetDfsBucketTuning(const DfsBucketTuning& update) {
+    std::lock_guard<std::mutex> runtime_tuning_lock(
+        dfs_runtime_tuning_mutex_);
     if (!bucket_allocator_ || !bucket_allocator_->IsInitialized()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -1034,20 +1061,15 @@ MasterService::SetDfsBucketTuning(const DfsBucketTuning& update) {
     }
 
     DfsBucketTuningResult tuning_result;
-    {
-        std::lock_guard<std::mutex> lock(dfs_runtime_tuning_mutex_);
-        if (!dfs_runtime_tuning_) dfs_runtime_tuning_ = DfsBucketTuning{};
-        auto& persisted = *dfs_runtime_tuning_;
-        persisted.ready_bucket_count = result->current.ready_bucket_target;
-        persisted.bucket_allocation_timeout_ms =
-            result->current.bucket_allocation_timeout_ms;
-        persisted.eviction_high_watermark =
-            result->current.eviction_high_watermark;
-        persisted.eviction_low_watermark =
-            result->current.eviction_low_watermark;
-        persisted.eviction_check_interval_seconds =
-            result->current.eviction_check_interval_seconds;
-    }
+    if (!dfs_runtime_tuning_) dfs_runtime_tuning_ = DfsBucketTuning{};
+    auto& persisted = *dfs_runtime_tuning_;
+    persisted.ready_bucket_count = result->current.ready_bucket_target;
+    persisted.bucket_allocation_timeout_ms =
+        result->current.bucket_allocation_timeout_ms;
+    persisted.eviction_high_watermark = result->current.eviction_high_watermark;
+    persisted.eviction_low_watermark = result->current.eviction_low_watermark;
+    persisted.eviction_check_interval_seconds =
+        result->current.eviction_check_interval_seconds;
 
     tuning_result.previous.ready_bucket_count =
         result->previous.ready_bucket_target;

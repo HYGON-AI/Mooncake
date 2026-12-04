@@ -2080,7 +2080,8 @@ class DfsBucketTuningAdminTest : public MasterAdminServerTest {
                     .string();
         std::filesystem::create_directories(root_);
 
-        enable_dfs_ = std::make_unique<ScopedEnvVar>("MOONCAKE_ENABLE_DFS", "1");
+        enable_dfs_ =
+            std::make_unique<ScopedEnvVar>("MOONCAKE_ENABLE_DFS", "1");
         allocator_type_ =
             std::make_unique<ScopedEnvVar>("MOONCAKE_DFS_ALLOCATOR_TYPE",
                                            "bucket");

@@ -9,6 +9,16 @@
 
 namespace mooncake {
 
+// Upper bounds accepted by the runtime tuning endpoint. Startup configuration
+// is only required to be positive; these caps exist because the values feed
+// steady_clock deadline arithmetic (a huge value overflows) and because an
+// unbounded wait budget or maintenance interval is not a useful operating
+// point. The admin handler and the allocator both validate against these, so
+// keep them in one place instead of duplicating literals.
+inline constexpr int64_t kMaxDfsRuntimeBucketAllocationTimeoutMs =
+    10 * 60 * 1000;
+inline constexpr int64_t kMaxDfsRuntimeEvictionIntervalSeconds = 60 * 60;
+
 struct DistributedStorageConfig {
     std::string fsdir = "/mnt/3fs/mooncake";
     std::string fs_adapter_type = "hf3fs";
