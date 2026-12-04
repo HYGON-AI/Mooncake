@@ -23,6 +23,8 @@ REPAIRED_DIR=""
 echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"
 
 if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
+    # An incomplete bundle build must not leave a previous wheel in the output.
+    (cd mooncake-wheel && rm -f -- "${OUTPUT_DIR}"/*.whl)
     PRIVATE_EXT_DIR="$(pwd)/plugins"
     PRIVATE_EXT_FILES=(libmooncake_dfe.so.1 libmooncake_ahe.so.1 mc_copy_kernel.co)
     for artifact in "${PRIVATE_EXT_FILES[@]}"; do
@@ -525,6 +527,14 @@ if [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
         -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0)
 fi
 
+# Keep the client's Store dependency inside the wheel during auditwheel repair.
+if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ] &&
+    [ -f "${WHEEL_PACKAGE_DIR}/libmooncake_store.so" ]; then
+    client="${WHEEL_PACKAGE_DIR}/mooncake_client"
+    existing_rpath=$(patchelf --print-rpath "$client")
+    patchelf --set-rpath "\$ORIGIN${existing_rpath:+:$existing_rpath}" "$client"
+fi
+
 # Keep repaired wheels from this invocation isolated, including on retries.
 REPAIRED_DIR=$(mktemp -d)
 RAW_WHEEL_DIR="${OUTPUT_DIR}"
@@ -846,7 +856,16 @@ if [ "${BUNDLE_PRIVATE_EXT:-0}" = "1" ]; then
         trap 'rm -rf -- "${unpack_dir}"' EXIT
         python${PYTHON_VERSION} -m wheel unpack "${repaired_wheel}" -d "${unpack_dir}"
         package_dirs=("${unpack_dir}"/*)
-        plugin_dir="${package_dirs[0]}/mooncake/plugins"
+        package_dir="${package_dirs[0]}/mooncake"
+        # The Store loader looks for plugins beside the library it runs from.
+        if [ -f "${package_dir}/libmooncake_store.so" ]; then
+            client_needed=$(patchelf --print-needed "${package_dir}/mooncake_client")
+            if ! grep -Fxq 'libmooncake_store.so' <<< "$client_needed"; then
+                echo "Error: bundled mooncake_client must load the wheel-local libmooncake_store.so" >&2
+                exit 1
+            fi
+        fi
+        plugin_dir="${package_dir}/plugins"
         mkdir -p "${plugin_dir}"
         for artifact in "${PRIVATE_EXT_FILES[@]}"; do
             install -m 0644 "${PRIVATE_EXT_DIR}/${artifact}" "${plugin_dir}/${artifact}"

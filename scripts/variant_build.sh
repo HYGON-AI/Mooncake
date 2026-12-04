@@ -298,6 +298,10 @@ trap restore_pyproject EXIT
 
 run_cmd mkdir -p "${FINAL_DIST_DIR}"
 
+if [ "${BUNDLE_PRIVATE_EXT}" -eq 1 ]; then
+    run_cmd rm -f -- "${FINAL_DIST_DIR}"/*.whl
+fi
+
 if [ "${RUN_DEPS}" -eq 1 ]; then
     run_cmd bash "${REPO_ROOT}/dependencies.sh" -y
 fi
