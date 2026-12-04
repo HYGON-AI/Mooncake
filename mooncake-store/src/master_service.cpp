@@ -12835,7 +12835,10 @@ void MasterService::DfsEvictionThreadFunc() {
             (dfs_allocator_->IsEvictionEnabled() || bucket_allocator_ != nullptr)) {
             ProcessInvalidatedDfsBuckets();
             const auto steady_now = std::chrono::steady_clock::now();
-            if (steady_now >= next_dfs_eviction_time) {
+            const bool tuning_changed =
+                dfs_eviction_tuning_changed_.exchange(
+                    false, std::memory_order_acq_rel);
+            if (tuning_changed || steady_now >= next_dfs_eviction_time) {
                 if (dfs_allocator_->IsEvictionEnabled()) {
                     RunDfsEviction();
                 } else {
@@ -12850,6 +12853,8 @@ void MasterService::DfsEvictionThreadFunc() {
                         std::memory_order_acquire)) {
                     bucket_allocator_->FlushDirtyMetadata();
                 }
+                // A runtime interval update wakes the next maintenance
+                // decision promptly; the new value is used for its deadline.
                 next_dfs_eviction_time =
                     std::chrono::steady_clock::now() +
                     dfs_allocator_->GetEvictionCheckInterval();

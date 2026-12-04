@@ -163,8 +163,10 @@ class MasterService {
     /**
      * @brief Dynamically set the max_bucket_count of the DFS bucket allocator.
      *
-     * Only valid in BUCKET mode; returns UNAVAILABLE_IN_CURRENT_MODE otherwise.
-     * @return the previous max_bucket_count on success.
+     * Only valid in BUCKET mode. Returns UNAVAILABLE_IN_CURRENT_MODE when the
+     * allocator is not configured; returns UNAVAILABLE_IN_CURRENT_STATUS when
+     * a configured allocator is temporarily uninitialized. The return value is
+     * the previous max_bucket_count on success.
      */
     tl::expected<int64_t, ErrorCode> SetDfsMaxBucketCount(
         int64_t new_max_bucket_count);
@@ -177,6 +179,52 @@ class MasterService {
         return dfs_filter_mode_.load(std::memory_order_acquire);
     }
     tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
+
+    /** Runtime update; an unset field keeps its current value. */
+    struct DfsBucketTuningUpdate {
+        std::optional<int64_t> ready_bucket_count;
+        std::optional<int64_t> bucket_allocation_timeout_ms;
+        std::optional<double> eviction_high_watermark;
+        std::optional<double> eviction_low_watermark;
+        std::optional<int64_t> eviction_check_interval_seconds;
+    };
+
+    /** Complete snapshot of the tunable values. */
+    struct DfsBucketTuning {
+        int64_t ready_bucket_count = 0;
+        int64_t bucket_allocation_timeout_ms = 0;
+        double eviction_high_watermark = 0.0;
+        double eviction_low_watermark = 0.0;
+        int64_t eviction_check_interval_seconds = 0;
+    };
+
+    /** Snapshot of the tunable values, or a mode/status availability error. */
+    tl::expected<DfsBucketTuning, ErrorCode> GetDfsBucketTuning() const;
+
+    struct DfsBucketTuningResult {
+        DfsBucketTuning previous;
+        DfsBucketTuning current;
+    };
+
+    /**
+     * @brief Apply a partial tuning update to the bucket allocator.
+     *
+     * Only valid in BUCKET mode. On success, returns both the values before and
+     * after the update; a rejected update leaves the allocator unchanged.
+     */
+    tl::expected<DfsBucketTuningResult, ErrorCode> SetDfsBucketTuning(
+        const DfsBucketTuningUpdate& update);
+
+    std::string GetLastDfsBucketTuningError() const;
+
+    /**
+     * @brief Whether runtime ready_bucket_count changes can take effect.
+     *
+     * True only when the bucket allocator started background creation workers.
+     * When false, a positive ready_bucket_count cannot be enabled without a
+     * restart, because nothing would refill the ready pool.
+     */
+    bool UsesDfsBucketCreateWorkers() const;
 
     bool UsesDfsBucketAllocator() const {
         return bucket_allocator_.get() != nullptr;
@@ -1840,10 +1888,19 @@ class MasterService {
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
+    std::mutex dfs_runtime_tuning_mutex_;
+    static thread_local std::string dfs_last_tuning_error_;
+    std::optional<DfsBucketTuning> dfs_runtime_tuning_;
+    // Set by the admin max_bucket_count endpoint. Replayed onto a rebuilt
+    // allocator so a root replacement does not silently restore the startup
+    // value. Guarded by dfs_runtime_tuning_mutex_.
+    std::optional<int64_t> dfs_runtime_max_bucket_count_;
+
     // Eviction thread related members
     std::thread eviction_thread_;
     std::thread dfs_eviction_thread_;
     std::atomic<bool> eviction_running_{false};
+    std::atomic<bool> dfs_eviction_tuning_changed_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
 
