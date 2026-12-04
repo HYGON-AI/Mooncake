@@ -3696,7 +3696,7 @@ TEST(ImmutableBucketAllocatorTest, RuntimeTuningAppliesOnlySuppliedFields) {
     EXPECT_EQ(tuning.eviction_check_interval_seconds, 5);
     EXPECT_DOUBLE_EQ(tuning.eviction_high_watermark, 0.9);
     EXPECT_DOUBLE_EQ(tuning.eviction_low_watermark, 0.7);
-    EXPECT_EQ(*tuning.ready_bucket_target, 0);
+    EXPECT_EQ(tuning.ready_bucket_target, 0);
 }
 
 TEST(ImmutableBucketAllocatorTest, RuntimeTuningAppliesWatermarksAndInterval) {
