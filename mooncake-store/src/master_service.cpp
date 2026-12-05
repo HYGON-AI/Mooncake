@@ -5034,20 +5034,34 @@ auto MasterService::GetReplicaList(const std::string& key,
     return resp;
 }
 
+void MasterService::UpdateDfsAccess(
+    const std::string& key, const std::vector<Replica::Descriptor>& replicas) {
+    if (!dfs_allocator_) return;
+    for (const auto& replica : replicas) {
+        if (replica.is_dfs_replica()) {
+            dfs_allocator_->UpdateAccess(key, replica.get_dfs_descriptor());
+        }
+    }
+}
+
 auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     const std::string& key,
                                     const ObjectMetadata& metadata,
-                                    ReadFollowUps& follow_ups)
+                                    ReadFollowUps& follow_ups,
+                                    ReadSourcePolicy policy)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
-    if (dfs_allocator_) {
-        for (const auto& replica : replica_list) {
-            if (replica.is_dfs_replica()) {
-                const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
-            }
+    const auto allowed = [policy](const Replica::Descriptor& replica) {
+        switch (policy) {
+            case ReadSourcePolicy::DEFAULT:
+                return true;
+            case ReadSourcePolicy::MEMORY_ONLY:
+                return replica.is_memory_replica();
+            case ReadSourcePolicy::DFS_ONLY:
+                return replica.is_dfs_replica();
         }
-    }
+        return false;
+    };
 
     if (replica_list.empty()) {
         if (metadata.AllReplicas([](const Replica& replica) {
@@ -5059,18 +5073,29 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
 
+    const auto selected =
+        std::find_if(replica_list.begin(), replica_list.end(), allowed);
+    if (selected == replica_list.end()) {
+        return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+    }
+
+    if (policy == ReadSourcePolicy::DEFAULT ||
+        policy == ReadSourcePolicy::DFS_ONLY) {
+        UpdateDfsAccess(key, replica_list);
+    }
+
     // TODO: NoF SSD support (ranhaojia)
-    if (replica_list[0].is_memory_replica()) {
+    if (selected->is_memory_replica()) {
         MasterMetricManager::instance().inc_mem_cache_hit_nums();
         MasterMetricManager::instance().inc_mem_cache_hit_bytes(
             static_cast<int64_t>(metadata.TotalLength()));
-    } else if (replica_list[0].is_local_disk_replica() ||
-               replica_list[0].is_disk_replica()) {
+    } else if (selected->is_local_disk_replica() ||
+               selected->is_disk_replica()) {
         MasterMetricManager::instance().inc_file_cache_hit_nums();
         MasterMetricManager::instance().inc_file_cache_hit_bytes(
             static_cast<int64_t>(metadata.TotalLength()));
     }
-    if (replica_list[0].is_dfs_replica()) {
+    if (selected->is_dfs_replica()) {
         MasterMetricManager::instance().inc_dfs_cache_hit_nums();
         MasterMetricManager::instance().inc_dfs_cache_hit_bytes(static_cast<int64_t>(metadata.TotalLength()));
     }
@@ -5110,6 +5135,14 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         }
     }
 
+    // Placement decisions above use the full readable replica set.
+    if (policy != ReadSourcePolicy::DEFAULT) {
+        replica_list.erase(
+            std::remove_if(
+                replica_list.begin(), replica_list.end(),
+                [&allowed](const auto& replica) { return !allowed(replica); }),
+            replica_list.end());
+    }
     return GetReplicaListResponse(std::move(replica_list),
                                   default_kv_lease_ttl_,
                                   metadata.GetPart(0).checksum());
@@ -5160,7 +5193,8 @@ auto MasterService::ReadReplicaListForAdmin(const ObjectMetadata& metadata)
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
-                                   const TenantId& tenant_id) {
+                                   const TenantId& tenant_id,
+                                   ReadSourcePolicy policy) {
     using GetResult = tl::expected<GetReplicaListResponse, ErrorCode>;
 
     assert(tenant_id.IsValid());
@@ -5182,7 +5216,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
             continue;
         }
         results[i] = ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
-                                     follow_ups);
+                                     follow_ups, policy);
     }
     follow_ups.Run(*this);
     return results;
@@ -8651,17 +8685,32 @@ MasterService::GetStorageConfig() const {
         dfs_configured ? dfs_config.fsdir : std::string();
     const std::string dfs_root_identity =
         dfs_configured ? dfs_root_identity_ : std::string();
+    const DfsConfig dfs_config_snapshot{
+        .enabled = DfsEnablementConfig::FromEnvironment().enabled ||
+                   dfs_config.UsesKvcs(),
+        .fsdir = dfs_config.fsdir,
+        .root_identity = dfs_root_identity,
+        .fs_adapter_type = dfs_config.fs_adapter_type,
+        .allocator_type = dfs_config.allocator_type,
+        .alignment = dfs_config.alignment,
+        .bucket_batch_alignment = dfs_config.bucket_batch_alignment,
+        .bucket_capacity = dfs_config.bucket_capacity,
+        .max_bucket_count = dfs_config.max_bucket_count,
+        .single_tenant = dfs_config.single_tenant,
+        .posix_write_context_enabled = dfs_config.posix_write_context_enabled,
+    };
     if (root_fs_dir_.empty() || cluster_id_.empty()) {
         LOG(INFO)
             << "Storage root directory or cluster ID is not set. persisting "
                "data is disabled.";
-        return GetStorageConfigResponse("", enable_disk_eviction_,
-                                        quota_bytes_, dfs_fsdir,
-                                        dfs_root_identity);
+        return GetStorageConfigResponse("", enable_disk_eviction_, quota_bytes_,
+                                        dfs_fsdir, dfs_root_identity,
+                                        dfs_config_snapshot);
     }
     std::string fsdir = root_fs_dir_ + "/" + cluster_id_;
     return GetStorageConfigResponse(fsdir, enable_disk_eviction_, quota_bytes_,
-                                    dfs_fsdir, dfs_root_identity);
+                                    dfs_fsdir, dfs_root_identity,
+                                    dfs_config_snapshot);
 }
 
 auto MasterService::MountLocalDiskSegment(const UUID& client_id,

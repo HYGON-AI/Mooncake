@@ -323,15 +323,26 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config, bool stage_nonlocal);
 
+    std::vector<int> batch_put_from_multi_buffers_with_policy(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config) override;
+
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
 
     std::vector<int> batch_get_session_refresh(
-        const std::vector<std::string> &keys) override;
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy policy = ReadSourcePolicy::DEFAULT) override;
 
     GetSessionStartResult
     batch_get_session_start_with_sources(
         const std::vector<std::string> &keys) override;
+
+    GetSessionStartResult batch_get_session_start_with_policy(
+        const std::vector<std::string> &keys,
+        ReadSourcePolicy source_policy) override;
 
     bool all_get_sessions_memory(
         const std::vector<std::string> &keys) const override;
@@ -516,6 +527,7 @@ class RealClient : public PyClient {
     async_simple::coro::Lazy<int> probe_dfs_read_rpc();
     async_simple::coro::Lazy<int> probe_dfs_write_rpc();
     std::vector<int> probe_dfs_health() override;
+    int get_dfs_enabled() override;
     int set_dfs_access_policy(bool allow_read, bool allow_write) override;
     int set_service_endpoint(const std::string& endpoint) override;
 
@@ -824,11 +836,41 @@ class RealClient : public PyClient {
         const std::string &tenant_id = "default",
         bool enable_client_http_server = false,
         int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
-        bool enable_dfs_prefetch = true,
-        bool enable_embedded_master = false);
+        bool enable_dfs_prefetch = true, bool enable_embedded_master = false);
+
+    tl::expected<void, ErrorCode> setup_internal(
+        const std::string &local_hostname, const std::string &metadata_server,
+        size_t global_segment_size, size_t local_buffer_size,
+        const std::string &protocol, const std::string &rdma_devices,
+        const std::string &master_server_addr,
+        const std::shared_ptr<TransferEngine> &transfer_engine,
+        const std::string &ipc_socket_path, int local_rpc_port,
+        bool enable_ssd_offload, bool start_offload_rpc_server,
+        const std::string &ssd_offload_path, const std::string &tenant_id,
+        bool enable_client_http_server, int client_http_port,
+        bool enable_dfs_prefetch, bool enable_embedded_master,
+        const std::string &metadata_cluster_id);
+
+    tl::expected<void, ErrorCode> setup_internal(
+        const std::string &local_hostname, const std::string &metadata_server,
+        size_t global_segment_size, size_t local_buffer_size,
+        const std::string &protocol, const std::string &rdma_devices,
+        const std::string &master_server_addr,
+        const std::shared_ptr<TransferEngine> &transfer_engine,
+        const std::string &ipc_socket_path, int local_rpc_port,
+        bool enable_ssd_offload, bool start_offload_rpc_server,
+        const std::string &ssd_offload_path, const std::string &tenant_id,
+        bool enable_client_http_server, int client_http_port,
+        bool enable_dfs_prefetch, bool enable_embedded_master,
+        const std::string &metadata_cluster_id,
+        const std::optional<DfsOptions> &options,
+        const std::optional<ClientOptions> &client_options = std::nullopt);
 
     // Overload that accepts a configuration dictionary
     tl::expected<void, ErrorCode> setup_internal(const ConfigDict &config);
+    tl::expected<void, ErrorCode> setup_internal(
+        const ConfigDict &config, const std::optional<DfsOptions> &options,
+        const std::optional<ClientOptions> &client_options = std::nullopt);
 
     tl::expected<void, ErrorCode> initAll_internal(
         const std::string &protocol, const std::string &device_name,
@@ -1510,6 +1552,14 @@ class RealClient : public PyClient {
         size_t local_buffer_size);
 
    private:
+    GetSessionStartResult StartGetSessions(
+        const std::vector<std::string> &keys, ReadSourcePolicy source_policy,
+        const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results);
+    const Replica::Descriptor *SelectSessionReplica(
+        const std::vector<Replica::Descriptor> &replicas,
+        const std::unordered_set<std::string> &local_endpoints,
+        ReadSourcePolicy source_policy) const;
+
     // Called while session_mutex_ is held; detached owners stay in the caller.
     void CollectOrphanedDfsPrefetchBuffers(
         bool prefetch_cache_enabled, SessionRangeReadContext &context,
@@ -1566,7 +1616,10 @@ class RealClient : public PyClient {
         bool enable_ssd_offload, bool start_offload_rpc_server,
         const std::string &ssd_offload_path, const std::string &tenant_id,
         bool enable_client_http_server, int client_http_port,
-        bool enable_dfs_prefetch, bool enable_embedded_master);
+        bool enable_dfs_prefetch, bool enable_embedded_master,
+        const std::string &metadata_cluster_id = {},
+        const std::optional<DfsOptions> &options = std::nullopt,
+        const std::optional<ClientOptions> &client_options = std::nullopt);
 
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;
