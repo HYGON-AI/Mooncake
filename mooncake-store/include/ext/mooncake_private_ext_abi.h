@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define MOONCAKE_DFE_ABI_VERSION 4u
+#define MOONCAKE_DFE_ABI_VERSION 5u
 #define MOONCAKE_AHE_ABI_VERSION 1u
 
 enum {
@@ -54,14 +54,39 @@ typedef enum mooncake_ext_io_op {
     MOONCAKE_EXT_IO_WRITE = 1,
 } mooncake_ext_io_op;
 
+typedef int (*mooncake_ext_io_executor)(
+    void* context, int64_t fd, mooncake_ext_iovec* iovecs,
+    uint64_t iovec_count, uint64_t offset, uint64_t total_size,
+    uint32_t op, uint32_t direct_io, uint64_t* bytes_done,
+    int32_t* error_code);
+
 /**
  * One logical I/O transfer. The public side always owns the buffers addressed
  * by `iovecs`; the provider must not retain any pointer after `io_batch`
  * returns. `offset` is the file offset of the first byte of `iovecs[0]`.
  *
- * `direct_io` requests the page-cache-bypassing semantics the caller would get
- * from a dedicated direct handle; the provider is responsible for any bounce
- * buffering that those semantics require.
+ * When an executor is supplied, it owns the adapter-side direct-I/O handling.
+ * The provider rejects direct runs whose offset or total size is not aligned to
+ * its direct-I/O block before invoking the executor; the public side then
+ * retries the affected request through adapter fallback. The provider forwards
+ * the direct_io flag for aligned runs.
+ *
+ * When `executor` is non-null, every physical run derived from this request is
+ * executed through that callback instead of provider-owned POSIX I/O. The
+ * callback and `executor_context` are synchronous: the provider must not retain
+ * either pointer, and all callback calls must finish before `io_batch` returns.
+ * The callback may run concurrently on multiple read workers, must not throw,
+ * and must not re-enter `io_batch`. The public owner must keep the context,
+ * adapter and buffers alive until that return. Requests with equal executor and
+ * context may be merged together.
+ * The executor returns `MOONCAKE_EXT_STATUS_OK` only when `bytes_done` equals
+ * `total_size`; any other byte count is a failed physical run.
+ *
+ * The public Store always sets `executor` and `executor_context`; the
+ * provider-owned POSIX branch that runs when both are null exists only for
+ * provider-side self-tests. Do not use it as a production fallback: it bypasses
+ * the public adapter, so it loses both the adapter-level I/O metrics the
+ * `IoScope` emits and the adapter's own direct-I/O bounce handling.
  *
  * `mergeable` tells the provider that this transfer may be coalesced with an
  * adjacent one that shares `fd` and a contiguous byte range. `worker_count` is
@@ -78,13 +103,18 @@ typedef struct mooncake_ext_io_request {
     uint32_t worker_count;
     mooncake_ext_iovec* iovecs;
     uint64_t iovec_count;
+    /* Public-side executor for each physical run. The public Store always
+     * sets it; leaving it null selects the provider-owned POSIX branch that
+     * exists for provider-side self-tests. */
+    mooncake_ext_io_executor executor;
+    void* executor_context;
     uint64_t reserved;
 } mooncake_ext_io_request;
 
 typedef struct mooncake_ext_io_result {
     int32_t status;
-    /* errno reported by the provider when status != OK (0 otherwise), so the
-     * caller can map ENOENT to FILE_NOT_FOUND exactly like the baseline. */
+    /* Error code from the provider or public executor; it may be synthesized
+     * for adapter-level mappings such as ENOENT/EOPNOTSUPP. */
     int32_t error_code;
     uint64_t bytes_done;
 } mooncake_ext_io_result;

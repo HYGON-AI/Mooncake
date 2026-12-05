@@ -37,6 +37,7 @@ constexpr uint64_t kDirectIoMaxChunk = 1ULL << 30;
 // read fan-out so a fully busy pool is the common steady state; beyond this a
 // read falls back to a transient allocation rather than blocking on a slot.
 constexpr size_t kMaxDirectStagingBuffers = 128;
+constexpr size_t kMaxDirectStagingBytes = 512ULL * 1024 * 1024;
 
 tl::expected<void, ErrorCode> ValidateIov(const iovec* iov, int iovcnt) {
     if (iovcnt < 0 || (iovcnt > 0 && iov == nullptr)) {
@@ -480,9 +481,11 @@ PosixFsAdapter::DirectStaging* PosixFsAdapter::AcquireDirectStaging(
                 return slot.get();
             }
         }
-        if (direct_staging_pool_.size() >= kMaxDirectStagingBuffers) {
-            // Pool exhausted; caller uses a transient allocation instead of
-            // blocking a worker thread on a sibling read.
+        if (direct_staging_pool_.size() >= kMaxDirectStagingBuffers ||
+            direct_staging_bytes_ >= kMaxDirectStagingBytes ||
+            size > kMaxDirectStagingBytes - direct_staging_bytes_) {
+            // Pool exhausted or capped by retained bytes; use a transient
+            // allocation instead of retaining another large bounce buffer.
             return nullptr;
         }
     }
@@ -501,13 +504,16 @@ PosixFsAdapter::DirectStaging* PosixFsAdapter::AcquireDirectStaging(
     std::lock_guard<std::mutex> lock(direct_staging_mutex_);
     // Re-check the cap under the lock: a concurrent reader may have appended
     // while we were allocating.
-    if (direct_staging_pool_.size() >= kMaxDirectStagingBuffers) {
-        // ~DirectStaging frees the buffer as `fresh` goes out of scope; the
-        // caller falls back to a transient allocation.
+    if (direct_staging_pool_.size() >= kMaxDirectStagingBuffers ||
+        size > kMaxDirectStagingBytes ||
+        direct_staging_bytes_ > kMaxDirectStagingBytes - size) {
+        // The pool cap may have been reached while allocation was in flight;
+        // let the transient owner free this buffer instead.
         return nullptr;
     }
     DirectStaging* slot = fresh.get();
     direct_staging_pool_.push_back(std::move(fresh));
+    direct_staging_bytes_ += size;
     return slot;
 }
 
@@ -569,7 +575,10 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtAligned(
     int fd, iovec* iov, int iovcnt, int64_t offset) {
     // Every direct-I/O constraint has already been checked, so preadv can
     // scatter straight into the caller's buffers without a bounce or memcpy.
-    const ssize_t ret = ::preadv(fd, iov, iovcnt, static_cast<off_t>(offset));
+    ssize_t ret;
+    do {
+        ret = ::preadv(fd, iov, iovcnt, static_cast<off_t>(offset));
+    } while (ret < 0 && errno == EINTR);
     if (ret < 0) {
         const int saved_errno = errno;
         return tl::make_unexpected(saved_errno == ENOENT
@@ -644,9 +653,11 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::DirectReadAtStaged(
     ErrorCode error = ErrorCode::OK;
     while (done < need) {
         const uint64_t left = std::min(window_size - done, kDirectIoMaxChunk);
-        const ssize_t ret =
-            ::pread(fd, window + done, static_cast<size_t>(left),
-                    static_cast<off_t>(window_start + done));
+        ssize_t ret;
+        do {
+            ret = ::pread(fd, window + done, static_cast<size_t>(left),
+                          static_cast<off_t>(window_start + done));
+        } while (ret < 0 && errno == EINTR);
         if (ret < 0) {
             const int saved_errno = errno;
             error = saved_errno == ENOENT ? ErrorCode::FILE_NOT_FOUND

@@ -32,6 +32,7 @@
 #include <sycl/sycl.hpp>
 #endif
 
+#include "bool_parser.h"
 #include "config.h"
 #include "ext/dfe_loader.h"
 #include "master_metric_manager.h"
@@ -515,6 +516,16 @@ struct DfsPrefetchTestEnv {
 };
 
 constexpr size_t kDfsPrefetchObjectSize = 4096;
+
+// Read merging defaults to off and only an explicit enabled value turns it on.
+// A loaded provider alone does not collapse calls, so the call-count contracts
+// below must key off this flag rather than off DfeProvider::available().
+bool DfsReadMergingConfigured() {
+    const char* raw = std::getenv("MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED");
+    if (raw == nullptr) return false;
+    const auto parsed = TryParseBool(raw);
+    return parsed.has_value() && *parsed;
+}
 
 std::string DfsPrefetchSource(size_t seed) {
     std::string source(kDfsPrefetchObjectSize, '\0');
@@ -1556,7 +1567,7 @@ TEST_F(RealClientLeasePrefetchTest,
 TEST_F(RealClientLeasePrefetchTest,
        BatchPrefetchSubmittedReadFailureDoesNotRetrySharedKeys) {
     if (ext::DfeProvider::Instance().available()) {
-        GTEST_SKIP() << "Private raw I/O bypasses adapter fault injection; "
+        GTEST_SKIP() << "Provider changes injected adapter error semantics; "
                         "covered without the provider";
     }
     DfsPrefetchTestEnv dfs_env;
@@ -1629,9 +1640,11 @@ TEST_F(RealClientLeasePrefetchTest,
 
 TEST_F(RealClientLeasePrefetchTest,
        BatchPrefetchCoalescesReadsAndReusesCachedSharedKeys) {
-    if (ext::DfeProvider::Instance().available()) {
-        GTEST_SKIP() << "Private raw I/O bypasses adapter read counters; "
-                        "covered without the provider";
+    if (ext::DfeProvider::Instance().available() && DfsReadMergingConfigured()) {
+        GTEST_SKIP() << "DFS read merging is enabled, so the merged runs "
+                        "collapse the per-object call count asserted below; "
+                        "run with MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=0 to "
+                        "exercise the per-object contract";
     }
     DfsPrefetchTestEnv dfs_env;
     ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");

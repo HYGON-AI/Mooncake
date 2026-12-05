@@ -305,6 +305,8 @@ struct Run {
     uint64_t offset = 0;
     bool direct = false;
     uint64_t total = 0;
+    mooncake_ext_io_executor executor = nullptr;
+    void* executor_context = nullptr;
     std::vector<iovec> iovs;
     std::vector<Contribution> contributions;
 };
@@ -470,9 +472,43 @@ bool DirectIo(Run& run, bool write, int* io_errno) {
     return true;
 }
 
+// Execute one physical run. The public Store always supplies an executor, so
+// the executor branch is the production path; the provider-owned POSIX branch
+// below it exists only for provider-side self-tests and must not be reached in
+// a deployed process. Keeping it costs a pointer check and preserves the
+// standalone io_batch coverage in dfe_io_batch_test.cpp.
 int ExecuteRun(Run& run, bool write, int* io_errno) {
     *io_errno = 0;
     if (run.total == 0) return MOONCAKE_EXT_STATUS_OK;
+    if (run.executor != nullptr) {
+        if (run.direct &&
+            ((run.offset % kDirectAlignment) != 0 ||
+             (run.total % kDirectAlignment) != 0)) {
+            return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+        }
+        try {
+            std::vector<mooncake_ext_iovec> iovs;
+            iovs.reserve(run.iovs.size());
+            for (const auto& iov : run.iovs) {
+                iovs.push_back({iov.iov_base, iov.iov_len});
+            }
+            uint64_t bytes_done = 0;
+            int32_t error_code = 0;
+            const int status = run.executor(
+                run.executor_context, run.fd, iovs.data(), iovs.size(),
+                run.offset, run.total,
+                write ? MOONCAKE_EXT_IO_WRITE : MOONCAKE_EXT_IO_READ,
+                run.direct ? 1u : 0u, &bytes_done, &error_code);
+            *io_errno = error_code;
+            if (status == MOONCAKE_EXT_STATUS_OK &&
+                bytes_done != run.total) {
+                return MOONCAKE_EXT_STATUS_IO_ERROR;
+            }
+            return status;
+        } catch (...) {
+            return MOONCAKE_EXT_STATUS_IO_ERROR;
+        }
+    }
     if (run.direct) {
         if ((run.offset % kDirectAlignment) != 0 ||
             (run.total % kDirectAlignment) != 0) {
@@ -541,13 +577,17 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
                 const bool contiguous =
                     previous.fd == request.fd &&
                     previous.direct == (request.direct_io != 0) &&
+                    previous.executor == request.executor &&
+                    previous.executor_context == request.executor_context &&
                     previous.offset + previous.total == window.offset;
                 // The 1024-iovec guard applies to writes only. Writes pack one
                 // object per iovec, so a run must stay within the syscall limit
                 // to keep its planned cut points. Reads keep their original
-                // semantics: PositionalIo chunks any oversized run itself, and
-                // a merged read run shares one status, so a short read in it
-                // fails every key in that run.
+                // semantics: whichever layer executes the run splits any
+                // oversized iovec chain itself -- PositionalIo in the
+                // provider-owned path, ExecuteDfeAdapterIo when an executor is
+                // set -- and a merged read run shares one status, so a short
+                // read in it fails every key in that run.
                 const bool iov_count_fits =
                     !write ||
                     request.iovec_count <=
@@ -598,6 +638,8 @@ int IoBatchImpl(void*, const mooncake_ext_io_request* requests,
             run.fd = request.fd;
             run.offset = window.offset;
             run.direct = request.direct_io != 0;
+            run.executor = request.executor;
+            run.executor_context = request.executor_context;
             uint64_t limit = window.remaining;
             if (write) {
                 limit = std::min(limit, kMaxMergedRun);

@@ -70,8 +70,9 @@ constexpr char kDfsHealthProbePayload[] = "mooncake-dfs-health-v1\n";
 constexpr uint64_t kDfsDirectWriteMinAlignment = kDfsDirectIoAlignment;
 
 // The private data-plane extension owns the read merge algorithm. This helper
-// only decides whether the current configuration may use it: the provider
-// issues raw positional I/O, so it is valid only for the POSIX adapter.
+// only decides whether the current configuration may use it: physical I/O is
+// executed by the public POSIX adapter so its observer and fallback semantics
+// remain active.
 bool DfeDataPlaneAvailable(const DistributedStorageConfig& config) {
     return config.fs_adapter_type == "posix" &&
            mooncake::ext::DfeProvider::Instance().available();
@@ -92,14 +93,164 @@ ErrorCode MapExtReadFailure(int32_t status, int32_t error_code) {
         case MOONCAKE_EXT_STATUS_NOT_SUPPORTED:
             return ErrorCode::NOT_SUPPORTED;
         case MOONCAKE_EXT_STATUS_IO_ERROR:
-            // The provider reports the errno of the failing syscall, so the
-            // baseline mapping for a missing file still applies.
+            // The provider or public executor supplies an error code for
+            // mappings that preserve baseline semantics (for example ENOENT
+            // and EOPNOTSUPP); other adapter errors are intentionally generic.
             return error_code == ENOENT ? ErrorCode::FILE_NOT_FOUND
                                         : ErrorCode::FILE_READ_FAIL;
         case MOONCAKE_EXT_STATUS_DISABLED:
             return ErrorCode::NOT_SUPPORTED;
         default:
             return ErrorCode::FILE_READ_FAIL;
+    }
+}
+
+// Upper bound on iovecs per syscall: the kernel caps IOV_MAX at 1024. Shared by
+// the DFE adapter executor and the baseline bucket read path, so the two never
+// drift apart when one of them changes its chunking.
+constexpr size_t kMaxIovPerSyscall = 1024;
+
+int ExecuteDfeAdapterIo(void* raw_context, int64_t fd,
+                        mooncake_ext_iovec* ext_iovs, uint64_t iovec_count,
+                        uint64_t offset, uint64_t total_size, uint32_t op,
+                        uint32_t direct_io, uint64_t* bytes_done,
+                        int32_t* error_code) {
+    try {
+        if (raw_context == nullptr || bytes_done == nullptr ||
+            error_code == nullptr ||
+            (iovec_count != 0 && ext_iovs == nullptr) ||
+            (op != MOONCAKE_EXT_IO_READ && op != MOONCAKE_EXT_IO_WRITE)) {
+            return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+        }
+        auto* adapter = static_cast<FileSystemAdapter*>(raw_context);
+
+        // Reachability guard, not a comment-level nicety: the executor is a
+        // public ABI entry point, so a provider outside this repo can pass a
+        // request whose iovecs cover more bytes than total_size. Validating
+        // only after the syscall would be too late -- WriteAt/DirectWriteAt
+        // honour the iovec lengths alone, so the excess would already have
+        // overwritten the neighbouring object in the same bucket file before
+        // the post-call check fires. Reject before the first adapter call.
+        //
+        // The null-base check lives here rather than in the chunk loop for the
+        // same reason: an iovec past the first 1024 would otherwise only be
+        // inspected after an earlier chunk had already been written. Walking
+        // the whole chain once up front covers both checks together; on the
+        // write path the provider merges adjacent objects into one run, so
+        // multiple iovecs are the normal shape there, not the exception.
+        uint64_t declared = 0;
+        for (uint64_t i = 0; i < iovec_count; ++i) {
+            if (ext_iovs[i].base == nullptr && ext_iovs[i].length != 0) {
+                return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+            }
+            if (ext_iovs[i].length >
+                std::numeric_limits<uint64_t>::max() - declared) {
+                return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+            }
+            declared += ext_iovs[i].length;
+        }
+        if (declared != total_size) {
+            return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+        }
+
+        *bytes_done = 0;
+        *error_code = 0;
+        uint64_t iov_index = 0;
+        uint64_t consumed = 0;
+        std::vector<iovec> iovs;
+        while (iov_index < iovec_count) {
+            const size_t remaining_iovs =
+                static_cast<size_t>(iovec_count - iov_index);
+            const size_t count = std::min(kMaxIovPerSyscall, remaining_iovs);
+            iovs.clear();
+            iovs.reserve(count);
+            uint64_t chunk_bytes = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& source = ext_iovs[iov_index + i];
+                const uint64_t start = i == 0 ? consumed : 0;
+                const uint64_t length = source.length - start;
+                if (length >
+                    std::numeric_limits<uint64_t>::max() - chunk_bytes) {
+                    return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+                }
+                void* base = length == 0
+                                 ? source.base
+                                 : static_cast<char*>(source.base) + start;
+                iovs.push_back({base, static_cast<size_t>(length)});
+                chunk_bytes += length;
+            }
+            if (chunk_bytes == 0) {
+                iov_index += count;
+                consumed = 0;
+                continue;
+            }
+            const int io_fd = static_cast<int>(fd);
+            const int io_iovcnt = static_cast<int>(iovs.size());
+            const int64_t io_offset =
+                static_cast<int64_t>(offset + *bytes_done);
+            tl::expected<size_t, ErrorCode> result;
+            if (op == MOONCAKE_EXT_IO_WRITE) {
+                result = direct_io
+                             ? adapter->DirectWriteAt(io_fd, iovs.data(),
+                                                      io_iovcnt, io_offset)
+                             : adapter->WriteAt(io_fd, iovs.data(), io_iovcnt,
+                                                io_offset);
+            } else {
+                result = direct_io
+                             ? adapter->DirectReadAt(io_fd, iovs.data(),
+                                                     io_iovcnt, io_offset)
+                             : adapter->ReadAt(io_fd, iovs.data(), io_iovcnt,
+                                               io_offset);
+            }
+            if (!result) {
+                // A read that hits NOT_SUPPORTED cannot be helped by the
+                // baseline path: it would re-issue the same read on the same
+                // adapter and fail identically, only adding a fallback log
+                // line. Report NOT_SUPPORTED directly so MapExtReadFailure
+                // surfaces ErrorCode::NOT_SUPPORTED to the caller.
+                //
+                // Writes keep EOPNOTSUPP in error_code. That does not trigger a
+                // buffered retry: the caller maps it to ErrorCode::NOT_SUPPORTED
+                // and fails the object, logging that direct write should be
+                // turned off. Keeping the errno distinct is what lets a caller
+                // tell "this adapter has no direct write" apart from a genuine
+                // I/O failure.
+                if (result.error() == ErrorCode::NOT_SUPPORTED) {
+                    if (op == MOONCAKE_EXT_IO_WRITE) {
+                        *error_code = EOPNOTSUPP;
+                        return MOONCAKE_EXT_STATUS_IO_ERROR;
+                    }
+                    return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
+                }
+                *error_code = result.error() == ErrorCode::FILE_NOT_FOUND
+                                  ? ENOENT
+                                  : 0;
+                return MOONCAKE_EXT_STATUS_IO_ERROR;
+            }
+            if (*result == 0 || *result > chunk_bytes ||
+                *result > total_size || *bytes_done > total_size - *result) {
+                return MOONCAKE_EXT_STATUS_IO_ERROR;
+            }
+            *bytes_done += *result;
+            uint64_t advanced = *result;
+            while (advanced > 0) {
+                const uint64_t available =
+                    ext_iovs[iov_index].length - consumed;
+                const uint64_t step = std::min(advanced, available);
+                consumed += step;
+                advanced -= step;
+                if (consumed == ext_iovs[iov_index].length) {
+                    ++iov_index;
+                    consumed = 0;
+                }
+            }
+        }
+        return *bytes_done == total_size ? MOONCAKE_EXT_STATUS_OK
+                                         : MOONCAKE_EXT_STATUS_IO_ERROR;
+    } catch (...) {
+        if (bytes_done != nullptr) *bytes_done = 0;
+        if (error_code != nullptr) *error_code = 0;
+        return MOONCAKE_EXT_STATUS_IO_ERROR;
     }
 }
 
@@ -1145,9 +1296,9 @@ DistributedStorageBackend::BatchWriteBucket(
         }
     };
 
-    // The private data-plane extension owns the write-side run merge and
-    // parallelism. Every payload stays owned here; only the positional write
-    // is delegated. A shape the provider cannot take falls back below.
+    // The private extension plans merged runs and delegates each physical
+    // adapter call through ExecuteDfeAdapterIo. Write runs execute serially in
+    // the provider; the public adapter remains the owner of positional I/O.
     if (!prepared.empty() && DfeDataPlaneAvailable(distributed_config_)) {
         std::vector<mooncake_ext_iovec> iovecs(prepared.size());
         std::vector<mooncake_ext_io_request> io_requests(prepared.size());
@@ -1163,6 +1314,8 @@ DistributedStorageBackend::BatchWriteBucket(
             request.mergeable = 1;
             request.iovecs = &iovecs[i];
             request.iovec_count = 1;
+            request.executor = &ExecuteDfeAdapterIo;
+            request.executor_context = fs_adapter_.get();
         }
         std::vector<mooncake_ext_io_result> io_results(prepared.size());
         if (!mooncake::ext::DfeProvider::Instance().IoBatch(
@@ -1320,7 +1473,6 @@ void DistributedStorageBackend::ExecuteSingleReadTask(
         iovs.push_back({sink.data(), sink.size()});
     }
 
-    constexpr size_t kMaxIovChunk = 1024;
     ErrorCode error = ErrorCode::OK;
     uint64_t done = 0;
     size_t index = 0;
@@ -1335,7 +1487,7 @@ void DistributedStorageBackend::ExecuteSingleReadTask(
         pending.push_back({static_cast<char*>(iovs[index].iov_base) + consumed,
                            iovs[index].iov_len - consumed});
         for (size_t j = index + 1;
-             j < iovs.size() && pending.size() < kMaxIovChunk; ++j) {
+             j < iovs.size() && pending.size() < kMaxIovPerSyscall; ++j) {
             pending.push_back(iovs[j]);
         }
         auto read_result = task.direct_read
@@ -1403,8 +1555,9 @@ void DistributedStorageBackend::ExecuteReadTasks(
     }
 
     // One provider request per task. The provider merges adjacent requests
-    // that share an fd and parallelizes the resulting runs. Buffers and sinks
-    // stay owned here and outlive the synchronous call.
+    // that share an fd and parallelizes eligible read runs. Each physical
+    // adapter call remains synchronous; buffers and sinks stay owned here until
+    // the provider returns.
     std::vector<std::vector<char>> sinks(tasks.size());
     std::vector<std::vector<mooncake_ext_iovec>> iov_storage(tasks.size());
     std::vector<mooncake_ext_io_request> io_requests;
@@ -1451,6 +1604,8 @@ void DistributedStorageBackend::ExecuteReadTasks(
         io_request.worker_count = 0;
         io_request.iovecs = iovs.data();
         io_request.iovec_count = iovs.size();
+        io_request.executor = &ExecuteDfeAdapterIo;
+        io_request.executor_context = fs_adapter_.get();
         io_requests.push_back(io_request);
         task_indices.push_back(task_index);
     }
@@ -1474,8 +1629,10 @@ void DistributedStorageBackend::ExecuteReadTasks(
         });
         return;
     }
-    // Only a shape/availability rejection is rerun on the baseline path; an
-    // I/O error is final and is mapped through the provider's errno.
+    // Only a shape/availability rejection is rerun on the baseline path. A
+    // real I/O error is final: retrying it would repeat the same failed
+    // adapter operation. The public executor synthesizes only the error codes
+    // needed to preserve baseline mappings.
     std::vector<size_t> fallback;
     for (size_t i = 0; i < io_results.size(); ++i) {
         const auto& task = tasks[task_indices[i]];

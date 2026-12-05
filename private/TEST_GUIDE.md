@@ -1,6 +1,6 @@
 # 私有扩展（DFE / AHE）测试指导
 
-> 适用版本：ABI DFE v4、AHE v1。本文所有命令均以
+> 适用版本：ABI DFE v5、AHE v1。本文所有命令均以
 > `/stortest/wangrui_space/HYGON-AI/mooncake-das` 为仓库根目录。
 
 ## 0. 前置准备
@@ -91,9 +91,8 @@ RESULT: PASS
 
 - `dfe_run_planner_test`：覆盖 4 MiB 上限、绝对 batch boundary、跨 run
   字节归属、读侧 iovec 合并和异常输入终止；
-- `dfe_io_batch_test`：通过真实 DFE ABI 和临时文件验证多 iovec 写入跨越
-  run 切分，以及单请求超过 1024 个 iovec 的读侧内部分块和相邻请求
-  合并后的读侧分块。
+- `dfe_io_batch_test`：通过真实 DFE ABI 验证 provider-owned I/O、executor run 回调的多 run
+  切分，以及单请求超过 1024 个 iovec 的读侧内部分块和相邻请求合并后的读侧分块。
 
 手动运行：
 
@@ -162,11 +161,18 @@ ctest --test-dir build --output-on-failure \
 通过标准：与第三层结果一致（数量、通过率相同）。
 一致性即证明"有/无私有实现，功能正确性不变"。
 
-`BatchReadIssuesOneReadPerObjectWithoutProvider` 在 provider 已加载时会自动
-`SKIP`（provider 是进程级单例，该用例只验证无 `.so` 基线，由第三层覆盖）。
+`BatchReadIssuesOneReadPerObjectWhenMergingOff` 校验"每个对象一次 adapter 读"。读合并默认关闭，
+provider 按与公共 `TryParseBool` 相同的规则解析 `MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED`：只有
+大小写不敏感的 `1`/`true`/`yes`/`on`/`enable` 才打开，不设或其余取值都保持关闭。因此 provider
+加载但未开启合并时该用例照常运行；只有在**已加载 provider 且开启了读合并**时才自动 `SKIP`。
 
-> 若测试进程未触发 DFS/加速器初始化，可能看不到加载日志，属正常；
-> 加载日志以服务级验证（第 5 层）为准。
+用例在第三个对象前留了空隙（`allocator_->Allocate("merged_task_spacer", ...)`），所以即使开启
+合并，前两个对象最多合成一个 run，第三个必然独立，调用次数会从 3 降到 2——契约仍然不成立，
+这就是跳过条件必须覆盖合并开关的原因。用 `MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=0` 可回到
+逐对象基线。
+
+注意 ctest 不会把 provider 的 `LOG(INFO)` 转发到测试输出，也不能只靠用例通过来断言 executor
+已加载；需要 `dfe_provider=loaded` 证据时，按 4.0 末尾说明直接运行测试二进制并收集日志。
 
 ### 4.1 已知失败基线（与私有化无关）
 
@@ -177,16 +183,20 @@ ctest --test-dir build --output-on-failure \
 | `file_storage_test` | `RemoveAllOrdinarySsdReclaimedAtWatermark`、`RemoveAllReclaimsOrdinaryFileBesideManagedFiles`、`RemoveAllReclaimsOrdinaryFileAfterProtectedPrefix`（走 `file_per_key_dir`/`managed_ssd`，不经过 DFE；`StoredFileBytes` 统计为 0） |
 | `dfs_immutable_bucket_client_test` | `UpsertKeepsSynchronousDfsSemantics`、`BatchUpsertKeepsSynchronousDfsSemantics`、`StaleDfsReadRetryAllowsExistenceFilteredDfs`、`DfsBucketEpochClientTest.HealthyRestartRefreshesOnlyUnchangedReadViews` |
 
-此外，以下 9 个用例靠公有 adapter 注入"写阻塞/写失败"来构造场景，
-数据面走 provider 后注入无法生效，因此在 provider 加载时自动 `SKIP`：
+以下用例在 provider 加载时也会运行，并经过公共 adapter executor；不再因 provider
+加载而自动 `SKIP`：
 
 | 套件 | 用例 |
 |---|---|
 | `DfsImmutableBucketClientTest` | `UpsertReturnsAfterWriteAndFailureRevokes`、`DfsOnlyObjectsLiveAndDieWithTheirBucket` |
 | `DfsBucketClientSlotTimeoutTest` | `SlotTimeoutKeepsMemoryReplicasForUnsubmittedChunks` |
-| `DfsBucketClientTest` | `BatchPutDeadlineKeepsMemoryAndLateDfsWriteIsRevoked`、`DuplicateKeyTimeoutKeepsEveryBufferAlive`、`FailedBoundedAsyncWriteKeepsMemoryReplica`、`ServiceMetricsAsyncWriteMovesFromPendingToPhysicalOutcome`、`ServiceMetricsDeadlineSettlesBlockedWriteAndIgnoresLateResult`、`ServiceMetricsSynchronousDualWriteReportsPhysicalPartialOutcome` |
+| `DfsBucketClientTest` | `ChecksumReusesDfsD2hBeforeMemoryPublication`、`BatchIoFailureRevokesAllKeysInBatch`、`BatchPutDeadlineKeepsMemoryAndLateDfsWriteIsRevoked`、`DuplicateKeyTimeoutKeepsEveryBufferAlive`、`FailedBoundedAsyncWriteKeepsMemoryReplica`、`ServiceMetricsAsyncWriteMovesFromPendingToPhysicalOutcome`、`ServiceMetricsDeadlineSettlesBlockedWriteAndIgnoresLateResult`、`ServiceMetricsSynchronousDualWriteReportsPhysicalPartialOutcome` |
+| `DfsBucketDirectWriteTest` | `WritesThroughDirectHandleAndReadsBack` |
 
-**判定标准**：有 `.so` 的失败集合 == 无 `.so` 的失败集合（skip 不计）。
+第 4 层测试进程不会把 provider 的 `LOG(INFO)` 自动显示在 ctest 输出中；因此不能仅凭 ctest
+通过断言 executor 已加载。应在服务日志中确认 `dfe_provider=loaded`；若测试进程无法取得
+服务日志，则应直接运行测试二进制并收集日志。POSIX 指标应通过客户端 `/metrics` 或
+`get_client_metrics()` 单独核对。
 
 ### 4.2 验证 512K 对齐生效（已并入发布门禁）
 
@@ -298,7 +308,7 @@ export MOONCAKE_DFS_BATCH_READ_STRIDE=2             # 合并读任务交错步�
 ### 6.1 1209 功能迁入回归
 
 H2D descriptor 复用、分组 kernel 和非对齐向量拷贝保留在 AHE。
-公有 wheel 不携带 provider 或 kernel，ABI 为 DFE v4、AHE v1。
+公有 wheel 不携带 provider 或 kernel，ABI 为 DFE v5、AHE v1。
 
 在同一 DTK 测试环境完成 `bash private/package_private_ext.sh` 后运行：
 

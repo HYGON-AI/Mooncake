@@ -200,6 +200,15 @@ static int check(const char* path, const char* sym, uint32_t abi) {
         printf("  [FAIL] %s ABI 握手返回 %d\n", sym, rc);
         return 1;
     }
+    if (strstr(sym, "dfe") != NULL) {
+        mooncake_dfe_ext* dfe = &ext.dfe;
+        if (dfe->io_batch == NULL || dfe->align_batch_offset == NULL ||
+            dfe->prepare_bucket_write == NULL || dfe->seal_bucket == NULL ||
+            dfe->buffer_policy == NULL) {
+            printf("  [FAIL] DFE required callbacks are incomplete\n");
+            return 1;
+        }
+    }
     printf("  [ OK ] %s 握手成功\n", sym);
     return 0;
 }
@@ -240,11 +249,19 @@ EOF
             say_fail "ABI 握手失败"
         fi
     else
-        say_warn "冒烟程序编译失败，跳过"
+        if [ "${REQUIRE_ABI_SMOKE:-0}" = "1" ]; then
+            say_fail "ABI 冒烟程序编译失败"
+        else
+            say_warn "冒烟程序编译失败，跳过"
+        fi
         sed 's/^/         /' "$tmpdir/build.log" | tail -5
     fi
 else
-    say_warn "缺少 ABI 头或 cc，跳过冒烟测试"
+    if [ "${REQUIRE_ABI_SMOKE:-0}" = "1" ]; then
+        say_fail "缺少 ABI 头或 cc，无法执行 ABI 冒烟"
+    else
+        say_warn "缺少 ABI 头或 cc，跳过冒烟测试"
+    fi
 fi
 
 echo "[7] DFE 批放置策略冒烟（生产尺寸桶）"
@@ -325,12 +342,25 @@ EOF
             say_fail "对齐关闭开关无效"
         fi
     else
-        say_warn "对齐冒烟程序编译失败，跳过"
+        if [ "${REQUIRE_ABI_SMOKE:-0}" = "1" ]; then
+            say_fail "对齐冒烟程序编译失败"
+        else
+            say_warn "对齐冒烟程序编译失败，跳过"
+        fi
         sed 's/^/         /' "$tmpdir_align/build.log" | tail -5
     fi
     rm -rf "$tmpdir_align"
+elif [ "$EXPECT_PROVIDERS" = "ahe" ]; then
+    # An AHE-only package is expected to have no DFE, so this step has nothing
+    # to exercise. Failing it under REQUIRE_ABI_SMOKE would make every
+    # ahe-only bundle fail for a correct artifact.
+    :
 else
-    say_warn "无 DFE 或缺 ABI 头/cc，跳过对齐冒烟"
+    if [ "${REQUIRE_ABI_SMOKE:-0}" = "1" ]; then
+        say_fail "无 DFE 或缺 ABI 头/cc，无法执行对齐冒烟"
+    else
+        say_warn "无 DFE 或缺 ABI 头/cc，跳过对齐冒烟"
+    fi
 fi
 
 echo "------------------------------------------------------------"

@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "bool_parser.h"
 #include "replica.h"
 #include "ext/dfe_loader.h"
 #include "metadata_store.h"
@@ -53,6 +54,15 @@ void WriteTestDfsReadProbe(const std::string& root,
         const auto contents = BuildDfsReadProbeContents(identity, probe_index);
         output.write(contents.data(), contents.size());
     }
+}
+
+// Read merging defaults to off and only an explicit enabled value turns it on;
+// the same spelling set as the provider's own boolean parser.
+bool DfsReadMergingConfigured() {
+    const char* raw = std::getenv("MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED");
+    if (raw == nullptr) return false;
+    const auto parsed = TryParseBool(raw);
+    return parsed.has_value() && *parsed;
 }
 
 // Exact pre-epoch struct_pack layouts, including the nested replica variant.
@@ -1631,12 +1641,6 @@ class DfsBucketDirectWriteTest : public ::testing::Test {
 };
 
 TEST_F(DfsBucketDirectWriteTest, WritesThroughDirectHandleAndReadsBack) {
-    // DfeProvider is a process-wide singleton; when it is loaded the write goes
-    // through the provider's merged path instead of the adapter, so this
-    // backend-to-adapter routing test only applies to a no-provider run.
-    if (mooncake::ext::DfeProvider::Instance().available()) {
-        GTEST_SKIP() << "DFE provider loaded; run without MOONCAKE_EXT_DIR";
-    }
     const std::string key = "direct_write_roundtrip";
     const std::string value(4096, 'D');
     const auto desc = WriteObject(key, value);
@@ -1648,11 +1652,6 @@ TEST_F(DfsBucketDirectWriteTest, WritesThroughDirectHandleAndReadsBack) {
 }
 
 TEST_F(DfsBucketDirectWriteTest, FailsWhenDirectUnsupported) {
-    // The adapter open path is bypassed by the provider, so this failure-routing
-    // test is only meaningful without a loaded DFE provider.
-    if (mooncake::ext::DfeProvider::Instance().available()) {
-        GTEST_SKIP() << "DFE provider loaded; run without MOONCAKE_EXT_DIR";
-    }
     adapter_->DisableDirectWriteOpen();
 
     const std::string key = "direct_write_unsupported";
@@ -2415,11 +2414,19 @@ TEST_F(DfsBucketBackendTest, BatchReadMixedContiguousAndNonContiguous) {
     }
 }
 
-TEST_F(DfsBucketBackendTest, BatchReadIssuesOneReadPerObjectWithoutProvider) {
-    // The provider is a process-wide singleton, so this baseline-only test
-    // cannot run once a provider is loaded; the no-provider run covers it.
-    if (mooncake::ext::DfeProvider::Instance().available()) {
-        GTEST_SKIP() << "DFE provider loaded; run with MOONCAKE_ENABLE_EXT=0";
+TEST_F(DfsBucketBackendTest, BatchReadIssuesOneReadPerObjectWhenMergingOff) {
+    // The assertion below is "one adapter read per object", which only holds
+    // while DFS read merging is off. Merging is off by default and only turns
+    // on with an explicit MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED value, and it
+    // needs a loaded provider to take effect at all. Skip on the merging
+    // configuration rather than on the provider alone: a loaded provider with
+    // merging off still issues one read per object.
+    if (mooncake::ext::DfeProvider::Instance().available() &&
+        DfsReadMergingConfigured()) {
+        GTEST_SKIP() << "DFS read merging is enabled, so object reads collapse "
+                        "into shared runs; run with "
+                        "MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED=0 to exercise "
+                        "the per-object baseline";
     }
     const std::string key1 = "merged_task_key_1";
     const std::string key2 = "merged_task_key_2";
