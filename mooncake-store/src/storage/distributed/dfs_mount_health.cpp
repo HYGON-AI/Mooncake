@@ -148,17 +148,19 @@ DfsMountCheckResult CheckDfsMount(const std::string& root, int root_fd,
         }
         if (selected.fs_type.empty())
             return {DfsMountStatus::kMissing, "Cannot identify DFS root mount"};
-        if (kVendorTypes.count(selected.fs_type))
-            return CheckVendorSource(selected.source, storage_path);
-
         const auto& actual = selected.fs_type;
         const char* configured = std::getenv("MOONCAKE_DFS_ALLOWED_FS_TYPES");
         const std::string allowed = configured ? configured : kDefaultTypes;
         std::istringstream types(allowed);
         std::string type;
         while (!actual.empty() && std::getline(types, type, ',')) {
-            if (Trim(type, " \t\r\n") == actual)
+            if (Trim(type, " \t\r\n") == actual) {
+                // The allowlist applies to every filesystem. Vendor source
+                // evidence is an additional check, never an admission bypass.
+                if (kVendorTypes.count(actual))
+                    return CheckVendorSource(selected.source, storage_path);
                 return {DfsMountStatus::kPresent, "fstype=" + actual};
+            }
         }
         return {DfsMountStatus::kMissing,
                 "DFS root filesystem is not allowed: fstype=" + actual +
