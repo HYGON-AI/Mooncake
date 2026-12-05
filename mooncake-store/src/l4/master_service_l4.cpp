@@ -178,8 +178,7 @@ bool WriteAll(int fd, const std::string& contents) {
 bool PublishExpectedDfsRootFile(const std::string& root,
                                 const std::string& path,
                                 const std::string& contents,
-                                int root_fd = AT_FDCWD,
-                                bool replace_existing = false) {
+                                int root_fd = AT_FDCWD) {
     const UUID suffix = generate_uuid();
     const std::string temp_path =
         path + "." + std::to_string(::getpid()) + "." +
@@ -211,36 +210,17 @@ bool PublishExpectedDfsRootFile(const std::string& root,
         return false;
     }
 
-    int publish_result = 0;
-    int publish_errno = 0;
-    if (replace_existing) {
-        publish_result = ::renameat(root_fd, temp_path.c_str(), root_fd,
-                                    path.c_str());
-        publish_errno = errno;
-    } else {
-        publish_result =
-            ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
-        publish_errno = errno;
-        if (publish_result == 0 || publish_errno == EEXIST) {
-            (void)::unlinkat(root_fd, temp_path.c_str(), 0);
-        }
+    const int publish_result =
+        ::linkat(root_fd, temp_path.c_str(), root_fd, path.c_str(), 0);
+    const int publish_errno = errno;
+    if (publish_result == 0 || publish_errno == EEXIST) {
+        (void)::unlinkat(root_fd, temp_path.c_str(), 0);
     }
-    if (publish_result != 0 &&
-        (!replace_existing && publish_errno != EEXIST)) {
+    if (publish_result != 0 && publish_errno != EEXIST) {
         ::unlinkat(root_fd, temp_path.c_str(), 0);
         static DfsLogLimiter log_limiter;
         if (auto suppressed = log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to publish DFS root file " << path << ": "
-                       << std::strerror(publish_errno)
-                       << ", suppressed=" << *suppressed;
-        }
-        return false;
-    }
-    if (replace_existing && publish_result != 0) {
-        ::unlinkat(root_fd, temp_path.c_str(), 0);
-        static DfsLogLimiter log_limiter;
-        if (auto suppressed = log_limiter.ShouldLog()) {
-            LOG(ERROR) << "Failed to replace DFS root file " << path << ": "
                        << std::strerror(publish_errno)
                        << ", suppressed=" << *suppressed;
         }
@@ -879,31 +859,9 @@ void MasterService::ReconcileDfsRootFiles() {
     reconcile(root, kDfsRootMarkerFileName,
               std::string(kDfsRootMarkerPayload,
                           sizeof(kDfsRootMarkerPayload) - 1));
-    // Keep the capability sidecar equal to the allocator's effective public
-    // capability. This also repairs a stale "1" when a master starts without
-    // the private provider, while avoiding a steady-state rewrite.
-    {
-        std::lock_guard capability_lock(dfs_capability_publish_mutex_);
-        const bool expected_value =
-            bucket_allocator_ && bucket_allocator_->MtimeRefreshOnSeal();
-        const std::string expected =
-            SerializeDfsWriteContextCapability(expected_value);
-        const std::string cap_path =
-            root + "/" + kDfsWriteContextCapabilityFileName;
-        const auto status = ReadExpectedDfsRootFile(cap_path, expected);
-        if (status == DfsRootFileStatus::kMissing ||
-            status == DfsRootFileStatus::kInvalid) {
-            if (!PublishExpectedDfsRootFile(root, cap_path, expected,
-                                            AT_FDCWD, true)) {
-                static DfsLogLimiter cap_log_limiter;
-                if (auto suppressed = cap_log_limiter.ShouldLog()) {
-                    LOG(ERROR) << "Failed to publish DFS write-context "
-                                  "capability "
-                               << cap_path << ", suppressed=" << *suppressed;
-                }
-            }
-        }
-    }
+    // No write-context capability sidecar is published. Bucket mtime is never
+    // consumed by Mooncake, so there is no seal-time refresh contract for the
+    // master to advertise; each client decides its own write-context ioctl.
     for (size_t probe_index = 0;
          probe_index < kDfsReadProbeDirectoryNames.size(); ++probe_index) {
         const auto directory_name =

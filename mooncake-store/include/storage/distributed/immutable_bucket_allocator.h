@@ -442,12 +442,12 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
      */
     size_t FlushDirtyMetadata();
 
-    // True when this allocator can refresh sealed bucket mtimes and will
-    // advertise that capability to clients.
+    // True when this allocator can refresh sealed bucket mtimes. Flushing is
+    // already gated on bucket recovery, so this only encodes whether the
+    // private provider is present and the write-context switch is on.
     bool MtimeRefreshOnSeal() const {
-        return bucket_recovery_enabled_ &&
-               provider_seal_notification_enabled_.load(
-                   std::memory_order_acquire);
+        return provider_seal_notification_enabled_.load(
+            std::memory_order_acquire);
     }
 
     /**

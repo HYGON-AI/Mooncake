@@ -105,7 +105,7 @@ void ExpectDefaultConfig(const DistributedStorageConfig& config) {
     EXPECT_EQ(config.deferred_free_duration, std::chrono::seconds(30));
     EXPECT_EQ(config.eviction_check_interval, std::chrono::seconds(5));
     EXPECT_TRUE(config.direct_read_enabled);
-    EXPECT_FALSE(config.direct_write_enabled);
+    EXPECT_TRUE(config.direct_write_enabled);
     EXPECT_TRUE(config.object_storage_config_path.empty());
     EXPECT_FALSE(config.UsesKvcs());
 }

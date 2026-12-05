@@ -81,11 +81,11 @@ struct DistributedStorageConfig {
     // (page-cache-bypassing where the adapter supports it, e.g. O_DIRECT on
     // POSIX). When false, reads go through the regular cached handles.
     bool direct_read_enabled = true;
-    // When true, bucket writes use direct-I/O handles. If direct I/O is
-    // unsupported or fails with a direct-I/O capability error, the write
-    // fails and the log instructs the operator to disable this flag and
-    // restart the client.
-    bool direct_write_enabled = false;
+    // When true (default), POSIX bucket writes use O_DIRECT handles so a
+    // returned write cannot sit in the page cache that a node restart would
+    // drop. If direct I/O is unsupported, the write fails and the log
+    // instructs the operator to set this to false and restart the client.
+    bool direct_write_enabled = true;
     // Baseline for the size-scaled DFS BatchGet deadline. Zero disables it.
     uint64_t batch_get_timeout_ms = 10000;
     // Fixed budget added after size scaling. Shared with BatchPut through

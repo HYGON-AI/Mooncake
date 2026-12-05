@@ -180,11 +180,13 @@ typedef struct mooncake_dfe_ext {
     /**
      * Prepare one bucket write handle.
      *
-     * The public caller decides whether the master capability permits this
-     * optimization and passes the root only for provider-local checks.
-     * Returns OK when the fd was configured, NOT_SUPPORTED/DISABLED when the
-     * baseline write path must be used, and IO_ERROR for a hard fd error. On
-     * failure the provider must leave the fd's write context unchanged.
+     * The public caller selects this optimization from its local adapter and
+     * runtime configuration. The provider performs the ioctl and returns the
+     * result; `dfs_root` is retained for ABI compatibility and provider-local
+     * checks. Returns OK when the fd was configured, NOT_SUPPORTED/DISABLED
+     * when the baseline write path must be used, and IO_ERROR for a hard fd
+     * error. On failure the provider must leave the fd's write context
+     * unchanged.
      */
     int (*prepare_bucket_write)(void* user_data, int fd,
                                 uint64_t max_write_bytes,

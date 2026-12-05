@@ -27,10 +27,10 @@ There is no per-entry header, footer, checksum, or persisted allocator
 metadata in this first implementation. A DFS descriptor records the bucket
 path and ID, value offset, object size, and aligned allocation size. The data
 plane opens an existing bucket for each request and uses synchronous positional
-I/O. A POSIX client with `MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true` uses 4 KiB-
-aligned `O_DIRECT` writes; non-POSIX adapters such as hf3fs keep their native
-buffered/USRBIO path. A successful request means that the requested write calls
-completed; it is not an `fsync` durability guarantee.
+I/O. A POSIX client uses 4 KiB-aligned `O_DIRECT` writes by default
+(`MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true`); non-POSIX adapters such as hf3fs
+keep their native buffered/USRBIO path. A successful request means that the
+requested write calls completed; it is not an `fsync` durability guarantee.
 
 Allocations append in request order. A rollback or removal changes the
 in-memory entry to a tombstone but never rewinds the append cursor and never
@@ -67,7 +67,7 @@ are consumed only by the master allocator.
 | `MOONCAKE_DFS_ROOT_DIR` | `/mnt/3fs/mooncake` | Shared directory containing bucket files. |
 | `MOONCAKE_DFS_FS_ADAPTER` | `hf3fs` | Filesystem adapter: `hf3fs` or `posix`. |
 | `MOONCAKE_DFS_ALIGNMENT` | `4096` | Power-of-two entry alignment; must divide bucket capacity. POSIX DIO requires at least `4096`. |
-| `MOONCAKE_DFS_DIRECT_WRITE_ENABLED` | `false` | Enable POSIX bucket `O_DIRECT` writes. Non-POSIX adapters keep their native path. Set this to `true` to opt in; if POSIX DIO is unsupported, writes fail and the client must be restarted with this variable set to `false`. |
+| `MOONCAKE_DFS_DIRECT_WRITE_ENABLED` | `true` | POSIX bucket `O_DIRECT` writes, enabled by default so a returned write cannot stay in the page cache a node restart would drop. Set to `false` to use buffered writes. Non-POSIX adapters keep their native path. If POSIX DIO is unsupported, writes fail and the client must be restarted with this variable set to `false`. |
 | `MOONCAKE_DFS_EVICTION_ENABLED` | `true` | Enable bucket-level eviction. |
 | `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK` | `0.9` | Usage ratio that starts normal eviction. |
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | `0.7` | Usage ratio at which normal eviction stops. |
@@ -81,6 +81,7 @@ export MOONCAKE_DFS_FS_ADAPTER=posix
 export MOONCAKE_DFS_BUCKET_CAPACITY=1073741824
 export MOONCAKE_DFS_MAX_BUCKET_COUNT=64
 export MOONCAKE_DFS_ALIGNMENT=4096
+# Direct writes are on by default; set to false for page-cache buffered writes.
 export MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true
 ```
 
@@ -98,11 +99,11 @@ This initial backend intentionally provides only the minimal runtime path:
 - Snapshot restore, OpLog recovery, standby promotion, and HA continuity do not
   reconstruct bucket state. Do not select `bucket` when those guarantees are
   required.
-- I/O is synchronous. POSIX bucket clients use `O_DIRECT` writes by default when
-  `MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true`; set it to `false` and restart the
-  client to use page-cache buffered writes. Non-POSIX adapters retain their
-  native path. There is no asynchronous DFS pipeline, read coalescing, prefetch,
-  or bucket read cache.
+- I/O is synchronous. POSIX bucket clients use `O_DIRECT` writes by default;
+  set `MOONCAKE_DFS_DIRECT_WRITE_ENABLED=false` and restart the client to use
+  page-cache buffered writes. Non-POSIX adapters retain their native path. There
+  is no asynchronous DFS pipeline, read coalescing, prefetch, or bucket read
+  cache.
 - There is no public administrator API for changing the maximum bucket count
   while the service is running.
 - The backend remains single-tenant and experimental. Only one active master
