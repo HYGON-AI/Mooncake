@@ -230,31 +230,22 @@ cd private/dist && ./verify_release.sh
 
 按[打包说明](../plugins/README.md)安装内部 wheel 后，启动 master 和 client。
 
-### 升级顺序约束（写上下文 / mtime）
+### 写上下文 / mtime
 
-master 启动后在 DFS 根目录**原子发布**
-`.mooncake_dfs_write_context_capability`（内容
-`mooncake-dfs-write-context-v1\n0\n` 或 `...\n1\n`：`1` 表示 master 能在 seal 时刷新桶
-mtime；`0` 表示不能）。默认 `bucket_recovery_enabled=false` 时值为 `0`，因此
-mtime 跳过和 NoExtendLock 优化都会关闭；发布前需记录与拆分前的性能对比。
-client 冷开时读取该文件：
+Bucket 文件的 mtime 不被 Mooncake 消费：DFS descriptor 中的 offset 和对象大小
+才是权威信息。因此 master 不再发布 `.mooncake_dfs_write_context_capability`，
+client 也不再读取该文件，写上下文只由本地的适配器类型、私有库是否加载以及
+`MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED` 决定。
 
-- **新 client**：只有解析到 `1` 才跳过“每次写更新 mtime”；文件缺失、损坏或为
-  `0` 时一律保留每次写的 mtime 更新（安全默认，mtime 不会冻结）。
-- **旧 client**（不读该文件，如基线 `fe0e9011`）：只要
-  `MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED` 开启且文件系统 ioctl 成功，就跳过
-  每次写 mtime，完全依赖 master 在 seal 时刷新。
+master 侧 seal 时的 mtime 刷新仍然由私有库完成，但仅在
+`bucket_recovery_enabled=true` 时执行：`FlushDirtyMetadata()` 在 recovery 关闭时
+直接返回，不做任何文件系统 I/O。这一约束是核心，因为 bucket rollover 会在分配
+线程上内联执行 flush，任何 fsync 或 ioctl 都可能阻塞 Master 请求。
 
-不安全组合：**不装 DFE 的 master（不在 seal 刷新 mtime）+ 旧 client** → 桶 mtime
-冻结在最后一次真实写入。
-
-安全升级顺序：
-
-1. 先升 client：新 client 会读能力文件，面对不装库的 master 自动保留每次写
-   mtime，无冻结风险；
-2. client 全部升级完成后，再允许 master 不带 DFE 运行；
-3. 过渡期若必须让旧 client 对接不装库的 master，在旧 client 上设
-   `MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED=0`，强制走每次写 mtime 的安全兜底。
+部署注意：master 与 client 应同时安装或同时不安装 DFE。若 client 装了 DFE 且
+`MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED` 开启，会跳过每次写的 mtime 更新；
+此时若 master 未装 DFE，seal 时不会补刷 mtime。由于 mtime 不被消费，这不影响
+正确性，但排查问题时需要知道两者的取值来源。
 
 ### 关键日志（glog INFO 级别，默认可见）
 
@@ -270,6 +261,7 @@ client 冷开时读取该文件：
 | `dfe_provider=disabled reason=symbol_not_found path=...` | 包不完整/文件被替换 | 重新打包 |
 | `ahe_provider=disabled reason=abi_mismatch ...` | AHE 同上 | 重编 |
 | `Failed to synchronize a DFS H2D stream during shutdown` | 退出时 stream 同步失败 | 偶发可接受，复现则排查 |
+| `DFS write-context optimization enabled; skipping per-write mtime updates` | POSIX bucket write fd 的 write-context ioctl 成功 | 每个 client 进程最多出现一次；未出现时检查 adapter、DFE 和环境变量 |
 
 快速过滤：
 

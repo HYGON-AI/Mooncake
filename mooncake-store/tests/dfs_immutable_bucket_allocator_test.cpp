@@ -41,7 +41,6 @@
 #include "storage/distributed/dfs_allocator_interface.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #include "storage/distributed/dfs_log_limiter.h"
-#include "storage/distributed/dfs_root_identity.h"
 #include "ext/dfe_loader.h"
 
 namespace mooncake::test {
@@ -1555,12 +1554,10 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDisabledReclaimsFilesAndUsesFreshBudg
     std::ofstream(tmp.file("bucket_000042.data")) << "orphan data";
     std::vector<std::string> old_files;
     for (const auto& entry : std::filesystem::directory_iterator(tmp.path())) {
-        // The root marker and the write-context capability file are directory
-        // infrastructure, not bucket files; the allocator recreates both on
-        // every Init and never reclaims them.
+        // The root marker is directory infrastructure, not a bucket file; the
+        // allocator recreates it on every Init and never reclaims it.
         const auto name = entry.path().filename();
-        if (name == kDfsRootMarkerFileName ||
-            name == kDfsWriteContextCapabilityFileName) {
+        if (name == kDfsRootMarkerFileName) {
             continue;
         }
         old_files.push_back(entry.path().string());
@@ -2843,9 +2840,8 @@ TEST(BucketMetadataDurabilityTest, EachBucketOwnsExactlyOneMetadataFile) {
         ASSERT_TRUE(alloc.MarkCommitted(key, *desc));
     }
 
-    // Bucket files have one `.meta` companion, alongside the master-owned DFS
-    // root marker and write-context capability file; there are no logs,
-    // snapshot slots, or rename temporaries.
+    // Bucket files have one `.meta` companion alongside the master-owned DFS
+    // root marker; there are no logs, snapshot slots, or rename temporaries.
     std::set<std::string> data_ids;
     std::set<std::string> meta_ids;
     bool found_root_marker = false;
@@ -2855,9 +2851,6 @@ TEST(BucketMetadataDurabilityTest, EachBucketOwnsExactlyOneMetadataFile) {
             found_root_marker = true;
             continue;
         }
-        // The capability file is published by every Init; it is not a bucket
-        // file and must not trip the bucket-only assertions below.
-        if (name == kDfsWriteContextCapabilityFileName) continue;
         ASSERT_EQ(name.rfind("bucket_", 0), 0u);
         const std::string id = name.substr(7, 6);
         const std::string suffix = name.substr(13);
@@ -2927,19 +2920,6 @@ TEST(BucketMetadataDurabilityTest, FlushRacesWithConcurrentAllocateAndCommit) {
     const size_t restored = recovered.TakeRecoveredReplicas().size();
     EXPECT_GE(restored, kTotal - kEntriesPerBucket);
     EXPECT_LE(restored, kTotal);
-}
-
-// The master publishes a tiny sidecar advertising whether it can refresh a
-// sealed bucket's mtime; the client only skips per-write mtime updates when it
-// parses "1". These tests pin the wire format end to end so a malformed,
-// stale, or absent file always falls back to the safe "unsupported" default.
-TEST(DfsWriteContextCapabilityTest, SerializeTrueRoundTripsAsSupported) {
-    const std::string serialized = SerializeDfsWriteContextCapability(true);
-    ASSERT_FALSE(serialized.empty());
-    EXPECT_LE(serialized.size(), kMaxDfsWriteContextCapabilitySize);
-    bool parsed = false;
-    ASSERT_TRUE(ParseDfsWriteContextCapability(serialized, &parsed));
-    EXPECT_TRUE(parsed);
 }
 
 TEST(ImmutableBucketAllocatorTest,
@@ -3030,88 +3010,6 @@ TEST(ImmutableBucketAllocatorTest,
 
     auto replacement = alloc.RetireAndCreateReplacementAllocator();
     EXPECT_EQ(alloc.GetUsedBytes(), 0u);
-}
-
-TEST(DfsWriteContextCapabilityTest, SerializeFalseRoundTripsAsUnsupported) {
-    const std::string serialized = SerializeDfsWriteContextCapability(false);
-    bool parsed = true;
-    ASSERT_TRUE(ParseDfsWriteContextCapability(serialized, &parsed));
-    EXPECT_FALSE(parsed);
-}
-
-TEST(DfsWriteContextCapabilityTest, ParseRejectsMalformedPayloads) {
-    const std::string prefix =
-        std::string(kDfsWriteContextCapabilityMagic) + "\n";
-
-    // On any parse failure the out-param must never be flipped to true: the
-    // client initializes it to false before calling, so a malformed or absent
-    // file always resolves to the safe "master cannot refresh" default.
-    const auto expect_unsupported = [](std::string_view payload) {
-        bool parsed = false;
-        EXPECT_FALSE(ParseDfsWriteContextCapability(payload, &parsed))
-            << "payload should not parse: " << std::string(payload);
-        EXPECT_FALSE(parsed);
-    };
-
-    expect_unsupported("");                   // absent / empty file
-    expect_unsupported("not-the-magic\n1\n");  // wrong magic
-    expect_unsupported(prefix + "1");          // missing trailing newline
-    expect_unsupported(prefix + "1\n\n");      // extra trailing byte
-    expect_unsupported(prefix + "2\n");        // digit out of range
-    expect_unsupported(prefix + "x\n");        // non-digit body
-    expect_unsupported(prefix + "1 extra\n");  // body longer than "<d>\n"
-    std::string oversized = prefix + "1\n";
-    oversized.append(kMaxDfsWriteContextCapabilitySize + 8, ' ');
-    expect_unsupported(oversized);             // over the size cap
-
-    // A null out-pointer is rejected without dereferencing it.
-    EXPECT_FALSE(ParseDfsWriteContextCapability(
-        SerializeDfsWriteContextCapability(true), nullptr));
-}
-
-TEST(DfsWriteContextCapabilityTest,
-     AllocatorOverwritesStaleCapabilityWithoutProvider) {
-    TempDir tmp("dfs_capability_publish_stale");
-    const std::string path = tmp.file(kDfsWriteContextCapabilityFileName);
-    {
-        std::ofstream out(path, std::ios::binary);
-        ASSERT_TRUE(out.good());
-        out << SerializeDfsWriteContextCapability(true);
-    }
-    if (mooncake::ext::DfeProvider::Instance().available()) {
-        GTEST_SKIP() << "provider is process-global and already loaded";
-    }
-    auto config = MakeBucketConfig(tmp.path(), 64 * 1024, 4);
-    config.ready_bucket_target = 0;
-    ImmutableBucketAllocator alloc;
-    ASSERT_TRUE(alloc.Init(config));
-    std::ifstream in(path, std::ios::binary);
-    ASSERT_TRUE(in.good());
-    const std::string contents((std::istreambuf_iterator<char>(in)),
-                               std::istreambuf_iterator<char>());
-    bool parsed = true;
-    ASSERT_TRUE(ParseDfsWriteContextCapability(contents, &parsed));
-    EXPECT_FALSE(parsed);
-}
-
-TEST(DfsWriteContextCapabilityTest, AllocatorPublishesCapabilityFileOnInit) {
-    TempDir tmp("dfs_capability_publish");
-    auto config = MakeBucketConfig(tmp.path(), 64 * 1024, 4);
-    config.ready_bucket_target = 0;
-    ImmutableBucketAllocator alloc;
-    ASSERT_TRUE(alloc.Init(config));
-
-    const std::string path = tmp.file(kDfsWriteContextCapabilityFileName);
-    std::ifstream in(path, std::ios::binary);
-    ASSERT_TRUE(in.good()) << "capability file missing at " << path;
-    const std::string contents((std::istreambuf_iterator<char>(in)),
-                               std::istreambuf_iterator<char>());
-    bool parsed = false;
-    ASSERT_TRUE(ParseDfsWriteContextCapability(contents, &parsed))
-        << "capability file is malformed: " << contents;
-    // The published value must match the master's runtime capability, whether
-    // or not the private extension is loaded in this process.
-    EXPECT_EQ(parsed, alloc.MtimeRefreshOnSeal());
 }
 
 TEST(ImmutableBucketAllocatorTest,

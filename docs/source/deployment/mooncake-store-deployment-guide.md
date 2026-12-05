@@ -1123,7 +1123,7 @@ is required.
 | `MOONCAKE_DFS_SHARD_COUNT` | Master and clients | `64` | Initial shard count. The master also discovers existing contiguous shard files at startup; running clients open added shards on demand. |
 | `MOONCAKE_DFS_SHARD_CAPACITY` | Master and clients | `4294967296` (4 GiB) | Logical file capacity of each shard in bytes. Each object is allocated wholly within one shard. |
 | `MOONCAKE_DFS_ALIGNMENT` | Master and clients | `4096` | Allocation alignment in bytes; must be a power of two and divide the shard capacity. POSIX bucket DIO requires at least `4096`. |
-| `MOONCAKE_DFS_DIRECT_WRITE_ENABLED` | Clients | `false` | Opt in to POSIX bucket `O_DIRECT` writes. Non-POSIX adapters such as hf3fs keep their native path. If POSIX DIO is unsupported, writes fail; set this to `false` and restart the client to use page-cache buffered writes. |
+| `MOONCAKE_DFS_DIRECT_WRITE_ENABLED` | Clients | `true` | POSIX bucket `O_DIRECT` writes, enabled by default. Non-POSIX adapters such as hf3fs keep their native path. If POSIX DIO is unsupported, writes fail; set this to `false` and restart the client to use page-cache buffered writes. |
 | `MOONCAKE_DFS_SINGLE_TENANT` | Master and clients | `true` | Currently must remain `true`. |
 | `MOONCAKE_DFS_EVICTION_ENABLED` | Master | `true` | Enable DFS allocator eviction. |
 | `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK` | Master | `0.9` | Usage ratio that triggers eviction. |
@@ -1208,11 +1208,12 @@ fragmentation.
 
 For `Put`, `BatchPut`, `Upsert`, and `BatchUpsert`, the client writes requested
 memory and NoF replicas, stages device buffers to host memory when necessary,
-and then performs positional DFS writes. POSIX bucket clients use synchronous `O_DIRECT` writes when
-`MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true`; the default is `false`. Set it to
-`false` and restart the client to use buffered writes. Non-POSIX adapters retain their
-native path. A successful request means the requested DFS write operations
-completed. It does **not** imply that an additional `fsync` completed. Batch operations isolate failures by key; a
+and then performs positional DFS writes. POSIX bucket clients use synchronous
+`O_DIRECT` writes by default (`MOONCAKE_DFS_DIRECT_WRITE_ENABLED=true`). Set it
+to `false` and restart the client to use buffered writes. Non-POSIX adapters
+retain their native path. A successful request means the requested DFS write
+operations completed. It does **not** imply that an additional `fsync`
+completed. Batch operations isolate failures by key; a
 failed key is revoked without downgrading successful keys.
 
 For a same-size `Upsert`, if either the existing object or the new request has

@@ -819,21 +819,9 @@ int PrepareBucketWrite(void*, int fd, uint64_t max_write_bytes,
         if (fd < 0 || dfs_root == nullptr) {
             return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
         }
-        const std::string capability = std::string(dfs_root) +
-                                       "/.mooncake_dfs_write_context_capability";
-        const int cap_fd = ::open(capability.c_str(), O_RDONLY | O_CLOEXEC);
-        if (cap_fd < 0) return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
-        char payload[64] = {};
-        ssize_t n = 0;
-        do {
-            n = ::read(cap_fd, payload, sizeof(payload) - 1);
-        } while (n < 0 && errno == EINTR);
-        const int close_result = ::close(cap_fd);
-        if (close_result != 0 || n <= 0 ||
-            std::string_view(payload, static_cast<size_t>(n)) !=
-                "mooncake-dfs-write-context-v1\n1\n") {
-            return MOONCAKE_EXT_STATUS_NOT_SUPPORTED;
-        }
+        // No cross-process capability gate: bucket mtime is never consumed by
+        // Mooncake, so the ioctl result alone decides whether the optimization
+        // is available on this handle.
         mooncake::storage_ioctl::WriteContext context{};
         context.is_iorank = 0;
         context.size = max_write_bytes;

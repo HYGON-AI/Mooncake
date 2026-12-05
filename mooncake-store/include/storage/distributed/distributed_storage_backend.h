@@ -297,8 +297,8 @@ class DistributedStorageBackend
     GetOrOpenBucketBuffered(int64_t bucket_id, const UUID& epoch);
 
     // Applies the POSIX write-context ioctl (skip per-write mtime, keep range
-    // locks) to a freshly opened bucket fd, honoring the once-per-epoch
-    // capability decision. Returns MOONCAKE_EXT_STATUS_OK when applied, a
+    // locks) to a freshly opened bucket fd, using the local adapter and
+    // provider state. Returns MOONCAKE_EXT_STATUS_OK when applied, a
     // MOONCAKE_EXT_STATUS_* reason when not, or IO_ERROR for a hard fd error.
     // Non-POSIX adapters always report NOT_SUPPORTED.
     int ApplyBucketWriteContext(int fd);
@@ -413,10 +413,10 @@ class DistributedStorageBackend
     // feature is off, where reads keep sharing bucket_id_cache_.
     std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
         bucket_id_read_cache_;
-    // Guarded by bucket_cache_mutex_. The capability is read once per master
-    // epoch; an unsupported write-context ioctl is latched for this process so
-    // unsupported filesystems are not reprobed on every cold bucket open.
-    std::optional<bool> bucket_write_context_capability_;
+    // Guarded by bucket_cache_mutex_. An unsupported write-context ioctl is
+    // latched for this process so unsupported filesystems are not reprobed on
+    // every cold bucket open. Bucket mtime is never consumed by Mooncake, so
+    // there is no master/client capability to negotiate.
     bool bucket_write_context_unavailable_ = false;
 
     tl::expected<void, ErrorCode> InitBucketModeLocked();

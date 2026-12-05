@@ -13,9 +13,11 @@ the private `.so` files unless every item passes.
       `mc_copy_kernel.co`，且三者同目录。
 - [ ] 私有库 ABI 版本与公有 `mooncake_private_ext_abi.h` 一致
       （DFE v5、AHE v1）；不一致时公有侧必须安全降级。
-- [ ] DFE v5 的 capability 文件由公共层原子发布；默认
-      `bucket_recovery_enabled=false` 时 capability 为 `0`，因此写上下文的
-      mtime 跳过优化和 NoExtendLock 优化均关闭，需记录与拆分前的性能对比。
+- [ ] 写上下文不再跨进程协商：master 不发布 capability 文件，client 不读取；
+      是否跳过每次写 mtime 仅由本地适配器类型、私有库加载状态和
+      `MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED` 决定。bucket mtime 不被
+      Mooncake 消费。seal 时的 mtime 刷新只在 `bucket_recovery_enabled=true`
+      时执行，因为 recovery 关闭时 `FlushDirtyMetadata()` 不做任何文件系统 I/O。
 - [ ] 符号收窄：`nm -D --defined-only private/dist/libmooncake_dfe.so.1`
       只暴露 `mooncake_dfe_extension_get`；AHE 同理只暴露
       `mooncake_ahe_extension_get`。

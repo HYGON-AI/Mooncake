@@ -27,7 +27,6 @@
 #include "crc32c.h"
 #include "bool_parser.h"
 #include "master_metric_manager.h"
-#include "storage/distributed/dfs_root_identity.h"
 #include "config/distributed_storage_config.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #ifdef USE_3FS
@@ -429,22 +428,6 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
         fs_adapter_->Shutdown();
         fs_adapter_.reset();
         return tl::make_unexpected(initial_creation_error);
-    }
-
-    // Advertise the allocator's effective capability through the public
-    // atomic sidecar. This deliberately does not depend on the private
-    // provider: a master without the DFE must overwrite a stale "1" with
-    // "0", so clients never skip their baseline mtime update accidentally.
-    const std::string capability = SerializeDfsWriteContextCapability(
-        MtimeRefreshOnSeal());
-    const std::span<const char> capability_data(capability.data(),
-                                                 capability.size());
-    if (auto published = PublishDfsFileAtomic(
-            *fs_adapter_, fsdir_ + "/" + kDfsWriteContextCapabilityFileName,
-            capability_data);
-        !published) {
-        LOG(WARNING) << "Failed to publish DFS bucket capability: "
-                     << published.error();
     }
 
     if (bucket_delete_concurrency_ > 0) {
@@ -2076,22 +2059,12 @@ size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
             if (status == MOONCAKE_EXT_STATUS_UNAVAILABLE ||
                 status == MOONCAKE_EXT_STATUS_DISABLED ||
                 status == MOONCAKE_EXT_STATUS_NOT_SUPPORTED) {
-                const bool was_enabled =
-                    provider_seal_notification_enabled_.exchange(
-                        false, std::memory_order_acq_rel);
-                if (!was_enabled) break;
-                const std::string capability =
-                    SerializeDfsWriteContextCapability(false);
-                const std::span<const char> capability_data(
-                    capability.data(), capability.size());
-                if (fs_adapter_ &&
-                    !PublishDfsFileAtomic(
-                        *fs_adapter_,
-                        fsdir_ + "/" + kDfsWriteContextCapabilityFileName,
-                        capability_data)) {
-                    LOG(WARNING)
-                        << "Failed to disable DFS bucket capability after "
-                           "provider failure";
+                // Stop issuing seal notifications once the provider reports the
+                // capability is gone. No sidecar is published: clients decide
+                // their own write-context ioctl, and bucket mtime is unused.
+                if (!provider_seal_notification_enabled_.exchange(
+                        false, std::memory_order_acq_rel)) {
+                    break;
                 }
             }
             static DfsLogLimiter log_limiter;
