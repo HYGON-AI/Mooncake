@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "ext/mooncake_private_ext_abi.h"
@@ -128,6 +129,72 @@ bool VerifyPattern(const std::vector<char>& buffer, uint64_t base,
                      static_cast<unsigned long long>(base + offset),
                      static_cast<int>(buffer[offset]),
                      static_cast<int>(ByteAt(base + offset)));
+        return false;
+    }
+    return true;
+}
+
+struct ExecutorProbe {
+    size_t calls = 0;
+    uint64_t bytes = 0;
+};
+
+int ProbeExecutor(void* raw_context, int64_t fd, mooncake_ext_iovec* iovecs,
+                  uint64_t iovec_count, uint64_t offset, uint64_t total_size,
+                  uint32_t op, uint32_t, uint64_t* bytes_done,
+                  int32_t* error_code) {
+    auto* probe = static_cast<ExecutorProbe*>(raw_context);
+    if (probe == nullptr || iovecs == nullptr || iovec_count == 0 ||
+        bytes_done == nullptr || error_code == nullptr ||
+        op != MOONCAKE_EXT_IO_WRITE) {
+        return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
+    }
+    std::vector<iovec> native_iovs;
+    native_iovs.reserve(iovec_count);
+    for (uint64_t i = 0; i < iovec_count; ++i) {
+        native_iovs.push_back(
+            {iovecs[i].base, static_cast<size_t>(iovecs[i].length)});
+    }
+    const ssize_t written = pwritev(fd, native_iovs.data(),
+                                    static_cast<int>(native_iovs.size()),
+                                    static_cast<off_t>(offset));
+    ++probe->calls;
+    if (written < 0) {
+        *bytes_done = 0;
+        *error_code = errno;
+        return MOONCAKE_EXT_STATUS_IO_ERROR;
+    }
+    *bytes_done = static_cast<uint64_t>(written);
+    *error_code = 0;
+    probe->bytes += *bytes_done;
+    return *bytes_done == total_size ? MOONCAKE_EXT_STATUS_OK
+                                     : MOONCAKE_EXT_STATUS_IO_ERROR;
+}
+
+bool CheckAdapterExecutor(const mooncake_dfe_ext& extension, int fd) {
+    std::vector<char> buffer(kWriteSize, 'x');
+    mooncake_ext_iovec iovec{buffer.data(), buffer.size()};
+    ExecutorProbe probe;
+    mooncake_ext_io_request request{};
+    request.fd = fd;
+    request.total_size = buffer.size();
+    request.op = MOONCAKE_EXT_IO_WRITE;
+    request.mergeable = 1;
+    request.iovecs = &iovec;
+    request.iovec_count = 1;
+    request.executor = &ProbeExecutor;
+    request.executor_context = &probe;
+    mooncake_ext_io_result result{};
+    if (extension.io_batch(extension.user_data, &request, &result, 1) != kOk ||
+        result.status != kOk || result.bytes_done != buffer.size() ||
+        probe.calls < 3 || probe.bytes != buffer.size()) {
+        std::fprintf(stderr,
+                     "adapter executor failed: status=%d bytes=%llu calls=%zu "
+                     "executor_bytes=%llu\n",
+                     result.status,
+                     static_cast<unsigned long long>(result.bytes_done),
+                     probe.calls,
+                     static_cast<unsigned long long>(probe.bytes));
         return false;
     }
     return true;
@@ -668,6 +735,7 @@ int main(int argc, char** argv) {
     }
 
     const bool write_ok = CheckWriteSplit(provider.extension, fd);
+    const bool executor_ok = CheckAdapterExecutor(provider.extension, fd);
     const bool single_read_ok =
         CheckSingleReadIovecChunking(provider.extension, fd);
     const bool merged_read_ok = CheckReadMerging(provider.extension, fd);
@@ -675,8 +743,10 @@ int main(int argc, char** argv) {
     const int failure = CheckCrossRunFailure(provider.extension);
     const int early_failure = CheckEarlyRunFailure(provider.extension);
     const int neighbor = CheckNeighborSuccess(provider.extension);
-    if (!write_ok || !single_read_ok || !merged_read_ok || failure == 1 ||
-        early_failure == 1 || neighbor == 1) return 1;
+    if (!write_ok || !executor_ok || !single_read_ok || !merged_read_ok ||
+        failure == 1 || early_failure == 1 || neighbor == 1) {
+        return 1;
+    }
     if (failure == kSkipExitCode || early_failure == kSkipExitCode ||
         neighbor == kSkipExitCode) {
         std::fprintf(stderr,

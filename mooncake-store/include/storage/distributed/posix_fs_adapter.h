@@ -121,6 +121,7 @@ class PosixFsAdapter : public FileSystemAdapter {
     std::string mount_path_;
 
     std::mutex direct_staging_mutex_;
+    size_t direct_staging_bytes_ = 0;
     std::vector<std::unique_ptr<DirectStaging>> direct_staging_pool_;
 };
 

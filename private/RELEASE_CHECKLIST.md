@@ -12,8 +12,8 @@ the private `.so` files unless every item passes.
       `libmooncake_dfe.so.1`；启用 AHE 时同时生成 `libmooncake_ahe.so.1` 与
       `mc_copy_kernel.co`，且三者同目录。
 - [ ] 私有库 ABI 版本与公有 `mooncake_private_ext_abi.h` 一致
-      （DFE v4、AHE v1）；不一致时公有侧必须安全降级。
-- [ ] DFE v4 的 capability 文件由公共层原子发布；默认
+      （DFE v5、AHE v1）；不一致时公有侧必须安全降级。
+- [ ] DFE v5 的 capability 文件由公共层原子发布；默认
       `bucket_recovery_enabled=false` 时 capability 为 `0`，因此写上下文的
       mtime 跳过优化和 NoExtendLock 优化均关闭，需记录与拆分前的性能对比。
 - [ ] 符号收窄：`nm -D --defined-only private/dist/libmooncake_dfe.so.1`
@@ -21,6 +21,24 @@ the private `.so` files unless every item passes.
       `mooncake_ahe_extension_get`。
 - [ ] `libmooncake_dfe.so.1` 不依赖设备运行时（`ldd` 无 HIP/CUDA）；
       `libmooncake_ahe.so.1` 仅依赖 HIP 运行时。
+
+## 1.1 门禁覆盖边界 / Gate Coverage Gaps
+
+`private/verify_release.sh` 在打包前运行。门禁会**计失败**的项：文件布局、架构、导出符号、
+依赖边界、`ldd` 无法解析、ABI 握手、DFE 批放置策略。只**打印不计失败**的项：AHE 的 `RUNPATH`
+（缺失或未指向设备运行时目录只告警）和 glibc/GLIBCXX 版本下限（仅打印，不设阈值比对），
+这两项需人工判读。另外门禁有三处覆盖不到，发布时需人工确认：
+
+- [ ] **ABI 头与宿主二进制同源**：握手程序编译时用的是工作树里的
+      `mooncake-store/include/ext/mooncake_private_ext_abi.h`，宿主二进制却是从
+      `BUILD_DIR` 复制的。旧构建目录可能通过握手却带着旧 ABI。打包前用同一
+      revision 重新构建 `BUILD_DIR`，或用最终装进 wheel 的宿主实际加载一次插件。
+- [ ] **打包机能直接解析 DTK 运行库**：门禁对 AHE 执行 `ldd` 和 `RTLD_NOW` 加载，
+      发生在 `scripts/build_wheel.sh` 扩充 `LD_LIBRARY_PATH` 之前，因此打包机必须
+      自身能解析 DTK/HIP 运行库；否则失败原因是环境而非产物。
+- [ ] **门禁不覆盖真实宿主内的加载**：门禁只隔离验证 provider。确认装好的宿主日志
+      出现 `dfe_provider=loaded`（HIP 机器另有 `ahe_provider=loaded`）是独立步骤，
+      见 `private/TEST_GUIDE.md`。
 
 ## 2. 部署布局 / Deployment Layout
 
