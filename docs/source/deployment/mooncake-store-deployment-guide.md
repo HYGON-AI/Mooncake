@@ -1008,10 +1008,12 @@ cache name must equal the selected source. Entries named `dcache`, `icache`,
 accessing the DFS data path. Thus a healthy vendor mount at `/dfs` cannot mask a
 local or unhealthy vendor mount at `/dfs/path`.
 
-For other filesystems, `MOONCAKE_DFS_ALLOWED_FS_TYPES` selects the exact Linux
-filesystem types permitted for root identity publication. It defaults to
+For all filesystems, `MOONCAKE_DFS_ALLOWED_FS_TYPES` selects the exact Linux
+filesystem types permitted for root identity publication. This allowlist is
+checked before vendor source evidence. It defaults to
 `parastor,storage,kingstorage,hdcfs,storage_uni`; a comma-separated override
-replaces that list. The Master checks the opened root descriptor's filesystem
+replaces that list. For example, `nfs` rejects `storage` even when its source
+has healthy proc evidence, and permits only the exact type `nfs`, not `nfs4`. The Master checks the opened root descriptor's filesystem
 before creating an identity file. Before and after identity publication, the
 path must still resolve to the descriptor's mount ID. Temporary-file creation,
 publication without

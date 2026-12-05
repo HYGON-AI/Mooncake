@@ -223,6 +223,38 @@ TEST_F(DfsMountHealthTest, OtherFilesystemsUseExactConfiguredAllowlistAndFd) {
     EXPECT_EQ(Check(root_).status, DfsMountStatus::kMissing);
 }
 
+TEST_F(DfsMountHealthTest, NfsOnlyAllowlistRejectsEveryVendorType) {
+    ::setenv("MOONCAKE_DFS_ALLOWED_FS_TYPES", "nfs", 1);
+    for (const auto* type : {"parastor", "storage", "kingstorage", "hdcfs",
+                             "storage_uni"}) {
+        Mounts(std::string("highP_paraCache01 /dfs ") + type + " rw 0 0\n");
+        const auto result = Check();
+        EXPECT_EQ(result.status, DfsMountStatus::kMissing) << type;
+        EXPECT_NE(result.reason.find("filesystem is not allowed"),
+                  std::string::npos);
+    }
+    Mounts("server:/export /dfs nfs rw 0 0\n");
+    EXPECT_EQ(Check().status, DfsMountStatus::kPresent);
+    Mounts("server:/export /dfs nfs4 rw 0 0\n");
+    EXPECT_EQ(Check().status, DfsMountStatus::kMissing);
+}
+
+TEST_F(DfsMountHealthTest, VendorAllowlistRequiresExactNonemptyMatch) {
+    for (const auto* allowed : {"", "storage_suffix", "Storage"}) {
+        ::setenv("MOONCAKE_DFS_ALLOWED_FS_TYPES", allowed, 1);
+        EXPECT_EQ(Check().status, DfsMountStatus::kMissing) << allowed;
+    }
+    ::setenv("MOONCAKE_DFS_ALLOWED_FS_TYPES", "nfs, \tstorage\r\n", 1);
+    EXPECT_EQ(Check().status, DfsMountStatus::kPresent);
+    // A denied filesystem must be rejected before touching proc storage.
+    ::setenv("MOONCAKE_DFS_ALLOWED_FS_TYPES", "nfs", 1);
+    const auto result = CheckDfsMount("/dfs/path/child", -1, root_ + "/mounts",
+                                      root_ + "/mounts");
+    EXPECT_EQ(result.status, DfsMountStatus::kMissing);
+    EXPECT_NE(result.reason.find("filesystem is not allowed"),
+              std::string::npos);
+}
+
 TEST_F(DfsMountHealthTest, AllowlistCannotBypassVendorSourceEvidence) {
     ::setenv("MOONCAKE_DFS_ALLOWED_FS_TYPES", "storage", 1);
     fs::remove(root_ + "/storage/123/paraCache01/sysname");
